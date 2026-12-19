@@ -118,8 +118,8 @@ function publicTaskError(error: unknown) {
  const message = raw.includes("/") ? "The operation could not finish. Review the selected folders and try again." : raw;
  return { code: value.code ?? "maintenance_failed", message, suggestedFix: value.suggestedFix ?? "The original installation was preserved where possible. Inspect service status and retry from Settings." };
 }
-function canStartService(record: LocalTaskRecord) {
- return record.kind === "service.stop" && record.phase === "complete" && record.result?.restarted !== true || record.kind !== "service.uninstall" && record.phase === "failed" && record.error?.code === "service_restart_failed";
+function canStartService(current: LocalTaskRecord) {
+ return current.kind === "service.stop" && current.phase === "complete" && current.result?.restarted !== true || current.kind !== "service.uninstall" && current.phase === "failed" && current.error?.code === "service_restart_failed";
 }
 function publicRecord(record: LocalTaskRecord) {
  const nextStep = record.phase === "complete"
