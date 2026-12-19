@@ -9,11 +9,13 @@ import { FilesystemSourceAdapter } from "../sources/filesystem";
 import { createAuditQuarantineSink, createPgliteIngestionRunLifecycle, syncSource } from "../sources/sync";
 import { importEml, importMbox, importIcs, importMeeting } from "../sources/generic-imports";
 import { captureBrainNote } from "./capture";
+import { extractLocalFile, PlainTextExtractor, PdfExtractor, OfficeDocumentExtractor, createAuditExtractionQuarantineSink } from "../sources/extractors";
+import { extname } from "node:path";
 
 export const LOCAL_INGESTION_CATALOG = [
  { name: "notes.capture", scope: "admin", boundary: "local-only", schema: { type: "object", required: ["content"], properties: { content: { type: "string" } }, additionalProperties: false } },
  { name: "sources.filesystem.sync", scope: "admin", boundary: "local-only", schema: { type: "object", required: ["path"], properties: { path: { type: "string" }, sourceId: { type: "string" } }, additionalProperties: false } },
- { name: "sources.local.import", scope: "admin", boundary: "local-only", schema: { type: "object", required: ["path", "format"], properties: { path: { type: "string" }, format: { type: "string", enum: ["eml", "mbox", "ics", "meeting"] }, sourceId: { type: "string" } }, additionalProperties: false } },
+ { name: "sources.local.import", scope: "admin", boundary: "local-only", schema: { type: "object", required: ["path", "format"], properties: { path: { type: "string" }, format: { type: "string", enum: ["eml", "mbox", "ics", "meeting", "document"] }, sourceId: { type: "string" } }, additionalProperties: false } },
 ] as const;
 type Dependencies = { repository: BrainRepository; store: BrainStore };
 function fail(code: string, message: string, fix: string): never { throw Object.assign(new Error(message), { code, retryable: false, suggestedFix: fix }); }
@@ -41,7 +43,7 @@ export async function executeLocalIngestion(dependencies: Dependencies, context:
   return serialized(store, identity.brainId + ":notes", async () => { check(); return captureBrainNote(repository, content); });
  }
  const sourceId = String(input.sourceId ?? (name === "sources.filesystem.sync" ? "filesystem" : "local-import:" + input.format));
- if (!/^[a-zA-Z0-9][a-zA-Z0-9:._-]{0,127}$/.test(sourceId) || /^(manas-|google:)/.test(sourceId) || sourceId === "legacy-archive") fail("reserved_source", "Source ID is invalid or reserved.", "Choose an ordinary local source ID.");
+ if (!/^[a-zA-Z0-9][a-zA-Z0-9:._-]{0,127}$/.test(sourceId) || /^(manas-|google:|integration:)/.test(sourceId) || sourceId === "legacy-archive") fail("reserved_source", "Source ID is invalid or reserved.", "Choose an ordinary local source ID.");
  const path = String(input.path);
  if (!isAbsolute(path)) fail("invalid_path", "Local source paths must be absolute.", "Pass an absolute source path.");
  const info = await lstat(path);
@@ -55,9 +57,12 @@ export async function executeLocalIngestion(dependencies: Dependencies, context:
  return serialized(store, key, async () => {
   check();
   const rows = await store.query<{ value: unknown }>("SELECT value FROM brain_operational_state WHERE key=$1", [key]);
-  const state = rows[0] ? (typeof rows[0].value === "string" ? JSON.parse(rows[0].value) : rows[0].value) as { binding: typeof binding; checkpoint?: SourceCheckpoint } : undefined;
+  let state = rows[0] ? (typeof rows[0].value === "string" ? JSON.parse(rows[0].value) : rows[0].value) as { sourceId?: string; binding: typeof binding; checkpoint?: SourceCheckpoint; filePaths?: string[]; enabled?: boolean } : undefined;
   if (state && JSON.stringify(state.binding) !== JSON.stringify(binding)) fail("source_binding_conflict", "Source ID already belongs to another directory or format.", "Reuse the original boundary or choose another source ID.");
-  if (!state) await store.query("INSERT INTO brain_operational_state (key,value) VALUES ($1,$2::jsonb)", [key, JSON.stringify({ binding })]);
+  const filePaths = name === "sources.filesystem.sync" ? state?.filePaths : [...new Set([...(state?.filePaths ?? []), canonical])].sort();
+  state = { sourceId, binding, enabled: state?.enabled !== false, ...(state?.checkpoint ? { checkpoint: state.checkpoint } : {}), ...(filePaths?.length ? { filePaths } : {}) };
+  if (rows[0]) await store.query("UPDATE brain_operational_state SET value=$2::jsonb,updated_at=now() WHERE key=$1", [key, JSON.stringify(state)]);
+  else await store.query("INSERT INTO brain_operational_state (key,value) VALUES ($1,$2::jsonb)", [key, JSON.stringify(state)]);
   let adapter: SourceAdapter;
   let imported: number | undefined;
   if (name === "sources.filesystem.sync") {
@@ -70,12 +75,21 @@ export async function executeLocalIngestion(dependencies: Dependencies, context:
     for await (const document of filesystem.scan(checkpoint)) { check(); yield { ...document, externalId: ids.get(resolve(document.provenance.sourcePath)) ?? relativeIds.get(document.suggestedPath) ?? document.externalId }; }
    } };
   } else {
-   if (info.size > 4 * 1024 * 1024) fail("input_too_large", "Import exceeds four MiB.", "Split the import into smaller files.");
-   const text = await readFile(canonical, "utf8");
-   if (Buffer.byteLength(text) > 4 * 1024 * 1024) fail("input_too_large", "Import exceeds four MiB.", "Split the import into smaller files.");
    const format = String(input.format);
-   if (!["eml", "mbox", "ics", "meeting"].includes(format)) fail("invalid_format", "Unsupported import format.", "Use eml, mbox, ics, or meeting.");
-   const documents = format === "eml" ? [importEml(text)] : format === "mbox" ? importMbox(text) : format === "ics" ? importIcs(text) : [importMeeting(text)];
+   let documents;
+   if (format === "document") {
+    const extension = extname(canonical).toLowerCase();
+    if (![".txt", ".md", ".markdown", ".json", ".csv", ".log", ".pdf", ".docx", ".xlsx", ".pptx"].includes(extension)) fail("invalid_format", "This document type is not supported.", "Choose a text, Markdown, CSV, JSON, log, PDF, Word, Excel, or PowerPoint file.");
+    const extracted = await extractLocalFile(canonical, [new PlainTextExtractor(), new PdfExtractor(), new OfficeDocumentExtractor()], 20 * 1024 * 1024, createAuditExtractionQuarantineSink(store));
+    const externalId = digest(sourceId + "\0" + canonical);
+    documents = [{ externalId, suggestedPath: `documents/${externalId}.md`, content: extracted.markdown, provenance: { sourceType: "document:" + extension.slice(1), sourcePath: canonical, retrievedAt: new Date().toISOString(), metadata: extracted.metadata }, deleted: false, contentHash: extracted.contentHash, extractionMetadata: extracted.metadata }];
+   } else {
+    if (info.size > 4 * 1024 * 1024) fail("input_too_large", "Import exceeds four MiB.", "Split the import into smaller files.");
+    const text = await readFile(canonical, "utf8");
+    if (Buffer.byteLength(text) > 4 * 1024 * 1024) fail("input_too_large", "Import exceeds four MiB.", "Split the import into smaller files.");
+    if (!["eml", "mbox", "ics", "meeting"].includes(format)) fail("invalid_format", "Unsupported import format.", "Use eml, mbox, ics, meeting, or document.");
+    documents = format === "eml" ? [importEml(text)] : format === "mbox" ? importMbox(text) : format === "ics" ? importIcs(text) : [importMeeting(text)];
+   }
    imported = documents.length;
    // A file is a delivery, not a complete inventory of this source.
    adapter = { id: sourceId, describe: () => ({ id: sourceId, version: "1", kind: format, trusted: true }), scan: async function* () { for (const document of documents) { check(); yield document; } } };
@@ -87,7 +101,7 @@ export async function executeLocalIngestion(dependencies: Dependencies, context:
   const lifecycle = createPgliteIngestionRunLifecycle(store, "local", identity.brainId, snapshotSettings.schemaPack, repository.root);
   const checkpoints = {
    get: async () => state?.checkpoint,
-   set: async (_id: string, checkpoint: SourceCheckpoint) => { check(); await store.query("UPDATE brain_operational_state SET value=$2::jsonb,updated_at=now() WHERE key=$1", [key, JSON.stringify({ binding, checkpoint })]); },
+   set: async (_id: string, checkpoint: SourceCheckpoint) => { check(); await store.query("UPDATE brain_operational_state SET value=$2::jsonb,updated_at=now() WHERE key=$1", [key, JSON.stringify({ sourceId, binding, enabled: state?.enabled !== false, checkpoint, ...(state?.filePaths ? { filePaths: state.filePaths } : {}) })]); },
   };
   const guarded = new Proxy(repository, { get(target, property) {
    const value = Reflect.get(target, property);

@@ -68,8 +68,7 @@ test("capture requires current opt-in and rejects unsupported model source spans
  await expect(runOneJob(engine.store!, "worker", { "memory-capture": handler })).rejects.toThrow("disabled");
  expect(await engine.repository.head()).toBe(initialHead);
  await expect(enqueueCaptureTurn(engine.store!, engine.config.stateRoot, input, (await engine.repository.getIdentity()).brainId)).rejects.toThrow("disabled");
- const oldJob = (await listJobs(engine.store!))[0];
- await cancelJob(engine.store!, oldJob.id);
+ expect((await listJobs(engine.store!))[0]).toMatchObject({ status: "failed", deadLettered: true });
  await configure(true);
  await expect(stageCaptureTurn(engine.store!, engine.config.stateRoot, input, (await engine.repository.getIdentity()).brainId)).rejects.toThrow("older capture grant");
  const next = { ...input, turnId: "new-turn" };
@@ -106,6 +105,7 @@ test("queued capture survives engine restart and recovers after local model conf
  await engine.close();
  const restarted = await createBrainEngine({ config, repositoryRoot, storePath: join(repositoryRoot, "..", "store"), providers: { generation: { id: "fixture-local", generate: async () => JSON.stringify({ spans: [{ start: 0, end: input.prompt.length }] }) } } });
  try {
+  await new Promise((resolve) => setTimeout(resolve, 1_050));
   expect(await restarted.operations.execute(owner, "jobs.run-one", {})).toMatchObject({ job: { status: "complete", attempts: 2 } });
   expect((await recall(restarted.repository, owner, { query: "Telescope" })).results).toHaveLength(1);
   expect((await listJobs(restarted.store!))[0].progress).toMatchObject({ captureSpans: [{ start: 0, end: input.prompt.length }] });

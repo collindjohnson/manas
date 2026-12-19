@@ -1,0 +1,316 @@
+Object.assign(render, {
+ async library(parent) {
+  const intro = card("Your library", "Browse notes and imported content, or choose a knowledge section to manage.");
+  actions(intro,
+   button("Browse all content", () => load("items"), true),
+   button("Memories", () => load("memories")),
+   button("Pinned questions", () => load("questions")),
+   button("Commitments & reminders", () => load("loops")),
+   button("Meeting preparation", () => load("meetings")),
+   button("Entities & relationships", () => load("entities")));
+  parent.append(intro);
+  const summary = card("Keep your knowledge useful", "Review saved memories, maintain questions, and track commitments with their supporting sources.");
+  parent.append(summary);
+ },
+ async items(parent, current) {
+  const status = await op("brain_status", {}); if (!current()) return;
+  const list = await op("list_pages", { includeDeleted: true }); if (!current()) return;
+  const pages = list.pages || [];
+  const deleted = pages.filter((page) => page.deleted), active = pages.filter((page) => !page.deleted);
+  const toolbar = card("Library content", active.length + " active items · " + deleted.length + " in Trash");
+  actions(toolbar, button("Export library", async () => {
+   const exported = await op("export_brain", { includeDeleted: false });
+   const blob = new Blob([JSON.stringify(exported, null, 2)], { type: "application/json" }), url = URL.createObjectURL(blob), link = el("a", "Download export");
+   link.href = url; link.download = "manas-library-export.json"; link.click(); URL.revokeObjectURL(url); message("Library export downloaded.");
+  })); parent.append(toolbar);
+  const filter = card("Find a library item", "Filters item names and source details. To search words inside content, use Search.");
+  const filterFields = el("div", undefined, "fields");
+  const query = field(filterFields, "query", "Filter by name or source", "search", "", false);
+  query.autocomplete = "off";
+  const sourceNames = Array.from(new Set(pages.map((page) => friendlySource(page.source?.type)))).sort((left, right) => left.localeCompare(right));
+  const source = choice(filterFields, "source", "Source", [["", "All sources"], ...sourceNames.map((name) => [name, name])]);
+  filter.append(filterFields);
+  const resultSummary = el("p", undefined, "muted"); resultSummary.setAttribute("role", "status"); resultSummary.setAttribute("aria-live", "polite"); resultSummary.setAttribute("aria-atomic", "true"); filter.append(resultSummary); parent.append(filter);
+  form(parent, "Add a note", "Save note", (node) => { field(node, "path", "Library path (for example notes/ideas.md)"); field(node, "content", "Note", "textarea"); }, async (value) => {
+   const result = await op("put_page", { path: value.path, content: value.content, expectedHead: status.head ?? null });
+   message("Note saved to the library."); await load("items");
+  });
+  if (!pages.length) empty(parent, "Add a note or connect a source to begin building your library.");
+  const openItem = async (metadata) => {
+   const page = metadata.deleted ? metadata : await op("get_page", { path: metadata.path });
+   if (!current()) return;
+   parent.querySelector("[data-item-detail]")?.remove();
+   const panel = card(page.path, friendlySource(page.source?.type) + (page.deleted ? " · in Trash" : "")); panel.dataset.itemDetail = "true"; if (!page.deleted) panel.append(el("pre", page.content, "excerpt"));
+   actions(panel, button("Back to all content", () => { const query = new URLSearchParams({ screen: "items" }); history.pushState({ screen: "items" }, "", location.pathname + "?" + query.toString()); load("items", true); }));
+   const revision = page.revision, head = status.head;
+   if (page.deleted) {
+    const restoreForm = form(panel, "Restore this item", "Restore to library", (node) => field(node, "path", "Restore path", "text", "notes/restored-" + page.id.slice(0, 8) + ".md"), async (value) => { await op("restore_page", { id: page.id, path: value.path, expectedRevision: revision, expectedHead: head }); await load("items"); message("Item restored."); });
+    const ageDays = page.deletedAt ? (Date.now() - Date.parse(page.deletedAt)) / 86400000 : 0;
+    if (ageDays >= 30) actions(panel, button("Permanently remove from current library", async () => { if (!await confirmChange("Permanently remove this item?", "This removes it from the current library after the 30-day retention period. Existing Git history still contains earlier versions.")) return; await op("purge_deleted_page", { id: page.id, expectedHead: head, retentionDays: 30 }); await load("items"); message("Item removed from the current library. Git history was retained."); }));
+    panel.append(restoreForm);
+   } else if (page.source?.type === "manas-memory") {
+    actions(panel, button("Manage this memory", () => load("memories"), true));
+   } else {
+    actions(panel,
+     button("Edit", () => form(panel, "Edit content", "Save changes", (node) => field(node, "content", "Markdown content", "textarea", page.content), async (value) => { await op("put_page", { path: page.path, content: value.content, expectedRevision: revision, expectedHead: head }); await load("items"); message("Changes saved."); })),
+     button("Move", () => form(panel, "Move item", "Move item", (node) => field(node, "path", "New library path", "text", page.path), async (value) => { await op("move_page", { from: page.path, to: value.path, expectedRevision: revision, expectedHead: head }); await load("items"); message("Item moved."); })),
+     button("View history", async () => { const history = await op("page_history", { path: page.path, limit: 100 }); const historyCard = card("Git history"); for (const entry of history.history || []) { const row = el("p", new Date(entry.createdAt).toLocaleString() + " · " + entry.message); if (entry.commit !== status.head) row.append(button("Restore this version", async () => { if (!await confirmChange("Restore this version?", "The current text will be replaced with this saved version. You can still inspect both versions in Git history.")) return; await op("revert_page", { path: page.path, ref: entry.commit, expectedRevision: revision, expectedHead: status.head }); await load("items"); message("Saved version restored."); })); historyCard.append(row); } panel.append(historyCard); }),
+     button("Move to Trash", async () => { if (!await confirmChange("Move this item to Trash?", "The item leaves normal search and library views. You can restore it from Trash.")) return; await op("delete_page", { path: page.path, expectedRevision: revision, expectedHead: head }); await load("items"); message("Item moved to Trash. You can restore it from the library."); }));
+   }
+   detail(panel, page.source || {}, "Source and import details");
+   parent.append(panel);
+  };
+  const activeSection = el("section"); activeSection.setAttribute("aria-label", "Active library items");
+  const trashSection = el("section"); trashSection.setAttribute("aria-label", "Trash");
+  parent.append(activeSection, trashSection);
+  const updateResults = () => {
+   const filteredActive = filterLibraryPages(active, query.value, source.value), filteredDeleted = filterLibraryPages(deleted, query.value, source.value);
+   resultSummary.textContent = "Showing " + filteredActive.length + " of " + active.length + " active items and " + filteredDeleted.length + " of " + deleted.length + " items in Trash.";
+   activeSection.replaceChildren(); trashSection.replaceChildren();
+   if (active.length) {
+    activeSection.append(el("h2", "Active items"));
+    if (!filteredActive.length) activeSection.append(el("p", "No active items match these filters.", "muted"));
+    for (const page of filteredActive) { const node = card(page.path); node.append(el("p", friendlySource(page.source?.type) + (page.stale ? " · needs refresh" : ""), "muted")); actions(node, button("Open item", () => navigateToItem(page.path), true)); activeSection.append(node); }
+   }
+   if (deleted.length) {
+    trashSection.append(el("h2", "Trash"));
+    if (!filteredDeleted.length) trashSection.append(el("p", "No items in Trash match these filters.", "muted"));
+    for (const page of filteredDeleted) { const node = card(page.path); node.append(el("p", "Deleted " + (page.deletedAt ? new Date(page.deletedAt).toLocaleDateString() : ""), "muted")); actions(node, button("Restore or permanently remove", () => navigateToItem(page.path))); trashSection.append(node); }
+   }
+  };
+  query.addEventListener("input", updateResults); source.addEventListener("change", updateResults); updateResults();
+  const requestedPath = new URLSearchParams(location.search).get("item");
+  if (requestedPath) {
+   const requestedPage = pages.find((page) => page.path === requestedPath);
+   if (requestedPage) await openItem(requestedPage);
+   else message("This library item is no longer available. Browse the current library items.", true);
+  }
+ },
+ async memories(parent) {
+  const results = el("section"); results.setAttribute("aria-label", "Recall results");
+  form(parent, "Recall", "Search memories", (node) => field(node, "query", "Search terms"), async (value, writeKey) => {
+   const data = await op("memory.recall", { query: value.query, limit: 50 }); results.replaceChildren(); if (!data.results.length) empty(results, "No current authorized memory matched.");
+   for (const memory of data.results) {
+    const node = card("Remembered assertion"); node.append(el("p", memory.text, "excerpt")); detail(node, memory.citation, "Source citation");
+    const revision = memory.citation.documentRevision;
+    actions(node, button("Correct", async () => {
+     const edit = form(node, "Correct assertion", "Save correction", (form) => field(form, "text", "Replacement assertion", "textarea", memory.text), async (value, writeKey) => { await op("memory.correct", { id: memory.id, expectedRevision: revision, idempotencyKey: writeKey, text: value.text, provenance: { sourceType: "user" } }); message("Correction saved. Search again to see the current assertion."); edit.remove(); });
+    }), button("Withdraw", async () => {
+     if (!await confirmChange("Withdraw this memory?", "This removes the assertion from ordinary retrieval and derived answers. Explicit owner history still retains it in Git.")) return;
+     await op("memory.forget", { id: memory.id, expectedRevision: revision, idempotencyKey: key(), reason: "Owner withdrawal from browser" }); node.remove(); message("Memory withdrawn.");
+    }), button("Owner history", async () => detail(node, await op("memory.history", { id: memory.id }), "Explicit owner history")));
+    results.append(node);
+   }
+   message(data.results.length + " current memories.");
+  });
+  parent.append(results);
+  form(parent, "Capture a memory", "Remember", (node) => { field(node, "text", "Assertion", "textarea"); field(node, "visibility", "Visibility labels, comma separated", "text", "private", false); }, async (value, writeKey) => {
+   await op("memory.remember", { text: value.text, visibility: labels(value.visibility), provenance: { sourceType: "user" }, idempotencyKey: writeKey }); message("Memory saved with owner provenance.");
+  });
+ },
+ async questions(parent, current) {
+  form(parent, "Pin a useful question", "Pin question", (node) => { field(node, "question", "Question", "textarea"); field(node, "visibility", "Visibility labels", "text", "private", false); }, async (value, writeKey) => { await op("questions.put", { question: value.question, visibility: labels(value.visibility), idempotencyKey: writeKey }); await load(); });
+  const data = await op("questions.list"); if (!current()) return;
+  const items = data.questions || data.pins || data;
+  if (!items.length) empty(parent, "Pin a question to maintain a grounded answer.");
+  for (const item of items) {
+   const node = card(item.question || item.id); node.prepend(badge(item.answer?.freshness || item.freshness || "missing"));
+   if (item.answer?.answer) node.append(el("p", item.answer.answer, "excerpt"));
+   detail(node, item);
+   if (item.answer?.answerId && item.answer?.outcome === "answered") answerFeedbackControls(node, item.answer.answerId);
+   actions(node,
+    button("Edit question", () => form(node, "Edit pinned question", "Save question", (edit) => {
+     field(edit, "question", "Question", "textarea", item.question);
+     field(edit, "visibility", "Visibility labels", "text", item.visibility.join(", "), false);
+    }, async (value, writeKey) => {
+     await op("questions.put", { id: item.id, expectedRevision: item.revision, question: value.question, visibility: labels(value.visibility), idempotencyKey: writeKey });
+     await load("questions"); message("Pinned question updated. Its previous answer is now out of date.");
+    })),
+    button("Queue refresh", async () => { await op("questions.refresh", { id: item.id }); await load("activity"); message("Answer refresh queued. Follow its progress in Activity."); }),
+    button("Remove pinned question", async () => {
+     if (!await confirmChange("Remove this pinned question?", "It will move to Library Trash. Its maintained answer will no longer be available, and you can restore the question from Library content.")) return;
+     await op("questions.delete", { id: item.id, expectedRevision: item.revision }); await load("questions"); message("Pinned question moved to Library Trash.");
+    }));
+   parent.append(node);
+  }
+ },
+ async entities(parent, current) {
+  const intro = card("Manage identities and connections", "Every identity or relationship is checked against cited library evidence before it is saved."); parent.append(intro);
+  const confidenceOptions = (currentValue) => { const options = [["0.5", "50% · tentative"], ["0.75", "75% · likely"], ["0.9", "90% · strong"], ["1", "100% · certain"]]; if (currentValue !== undefined && !options.some(([number]) => number === String(currentValue))) options.unshift([String(currentValue), "Keep current · " + Math.round(currentValue * 100) + "%"]); return options; };
+  const localDate = (value) => value ? new Date(Date.parse(value) - new Date(value).getTimezoneOffset() * 60000).toISOString().slice(0, 16) : "";
+  const isoDate = (value) => value ? new Date(value).toISOString() : undefined;
+  const sourcePanel = (target, citation) => button("View cited source", async () => {
+   const page = await op("get_page", { path: citation.path });
+   const quote = page.content.slice(citation.startOffset, citation.endOffset);
+   const source = card(page.path, "Verified supporting excerpt"); source.append(el("blockquote", quote, "excerpt")); target.append(source);
+  });
+  const foundEntities = el("section"); foundEntities.setAttribute("aria-label", "Matching entities"); parent.append(foundEntities);
+  form(parent, "Find an entity", "Find entity", (node) => field(node, "query", "Name or alias"), async (value) => {
+   const result = await op("entities.resolve", { query: value.query }); if (!current()) return;
+   foundEntities.replaceChildren();
+   if (!result.entities.length) { empty(foundEntities, "No exact entity name or alias matched. Create an entity below from cited library evidence."); message("No matching identity found."); return; }
+   if (result.needsReview) foundEntities.append(card("Several identities match", "Review the matches and use a more specific name or alias before editing."));
+   for (const item of result.entities) {
+    const node = card(item.name, item.entityType + " · aliases: " + (item.aliases.join(", ") || "none") + " · confidence " + Math.round(item.confidence * 100) + "%");
+    node.append(el("p", "Supporting evidence: " + item.evidence.length + " cited source" + (item.evidence.length === 1 ? "" : "s"), "muted"));
+    actions(node, ...item.evidence.slice(0, 3).map((citation) => sourcePanel(node, citation)));
+    if (!result.needsReview) actions(node, button("Edit identity", () => {
+     const panel = form(node, "Edit identity", "Save identity", (edit) => {
+      field(edit, "name", "Name", "text", item.name);
+      field(edit, "entityType", "Type", "text", item.entityType);
+      field(edit, "aliases", "Other names, comma separated", "text", item.aliases.join(", "), false);
+      field(edit, "visibility", "Visibility labels, comma separated", "text", item.visibility.join(", "), false);
+      field(edit, "validFrom", "Valid from (optional)", "datetime-local", localDate(item.validFrom), false);
+      field(edit, "validUntil", "Valid until (optional)", "datetime-local", localDate(item.validUntil), false);
+      const confidence = choice(edit, "confidence", "Confidence based on this evidence", confidenceOptions(item.confidence)); confidence.value = String(item.confidence);
+     }, async (input, writeKey) => {
+      const updated = await op("entities.put", { id: item.id, expectedRevision: item.revision, idempotencyKey: writeKey, name: input.name, entityType: input.entityType, aliases: labels(input.aliases), visibility: labels(input.visibility), evidence: item.evidence, confidence: Number(input.confidence), ...(isoDate(input.validFrom) ? { validFrom: isoDate(input.validFrom) } : {}), ...(isoDate(input.validUntil) ? { validUntil: isoDate(input.validUntil) } : {}) });
+      if (updated.needsReview) { await load("proposals"); message("This identity may match another record. Review the proposed merge in Settings → Review changes."); return; }
+      await load("entities"); message("Identity updated from its cited sources.");
+     });
+    }));
+    detail(node, item.evidence, "Technical details · citations"); foundEntities.append(node);
+   }
+   message(result.entities.length + " matching identity" + (result.entities.length === 1 ? "" : "ies") + ".");
+  });
+  const entitySources = el("section"); entitySources.setAttribute("aria-label", "Sources for new entities"); parent.append(entitySources);
+  form(parent, "Create an entity from a source", "Find source", (node) => field(node, "query", "Search library evidence"), async (value) => {
+   const result = await op("retrieval.search", { query: value.query, limit: 10, options: { mode: "keyword" } }); if (!current()) return;
+   entitySources.replaceChildren(); if (!result.results.length) empty(entitySources, "No current source matched. Try different words or import information first.");
+   for (const hit of result.results) {
+    const node = card(hit.path, hit.source || "Library source"); evidence(node, [{ text: hit.verifiedText, citation: hit.citation }]);
+    form(node, "Create identity from this evidence", "Save entity", (edit) => {
+     field(edit, "name", "Name"); field(edit, "entityType", "Type, such as person or project"); field(edit, "aliases", "Other names, comma separated", "text", "", false);
+     field(edit, "validFrom", "Valid from (optional)", "datetime-local", "", false); field(edit, "validUntil", "Valid until (optional)", "datetime-local", "", false);
+     const confidence = choice(edit, "confidence", "Confidence based on this evidence", confidenceOptions()); confidence.value = "0.75";
+    }, async (input, writeKey) => {
+     const created = await op("entities.put", { idempotencyKey: writeKey, name: input.name, entityType: input.entityType, aliases: labels(input.aliases), evidence: [hit.citation], confidence: Number(input.confidence), ...(isoDate(input.validFrom) ? { validFrom: isoDate(input.validFrom) } : {}), ...(isoDate(input.validUntil) ? { validUntil: isoDate(input.validUntil) } : {}) });
+     if (created.needsReview) { await load("proposals"); message("This name may match an existing identity. Review the proposed match in Settings → Review changes."); return; }
+     await load("entities"); message("Entity saved with its source citation.");
+    });
+    entitySources.append(node);
+   }
+  });
+  const relationshipResults = el("section"); relationshipResults.setAttribute("aria-label", "Relationship query results"); parent.append(relationshipResults);
+  form(parent, "Follow relationships", "Find connections", (node) => {
+   field(node, "from", "Start from an entity name or alias"); field(node, "to", "End at this entity (optional)", "text", "", false);
+   const direction = choice(node, "direction", "Follow", [["outbound", "Connections from this entity"], ["inbound", "Connections to this entity"], ["both", "Connections in either direction"]]); direction.value = "both";
+   choice(node, "depth", "Maximum steps", [["1", "One step"], ["2", "Two steps"], ["3", "Three steps"]]);
+  }, async (value) => {
+   const result = await op("relationships.query", { from: value.from, ...(value.to ? { to: value.to } : {}), direction: value.direction, maximumDepth: Number(value.depth), maximumResults: 20 }); if (!current()) return;
+   relationshipResults.replaceChildren();
+   if (result.outcome === "ambiguous_entity") { empty(relationshipResults, "Several identities match the starting name. Search for an exact name or alias first."); message("Choose a more specific entity name.", true); return; }
+   if (!result.results.length) { empty(relationshipResults, "No current cited connections matched. Add a relationship from a source below, or review the entity name."); message("No relationships found."); return; }
+   for (const match of result.results) {
+    const node = card(match.entity.name, match.entity.entityType + " · " + Math.round(match.confidence * 100) + "% confidence");
+    node.append(el("p", "Connection path: " + match.chain.map((edge) => edge.relationshipType).join(" → "), "excerpt"));
+    for (const edge of match.chain) {
+     const row = card(edge.relationshipType, "Supporting evidence: " + edge.evidence.length + " cited source" + (edge.evidence.length === 1 ? "" : "s"));
+     actions(row, ...edge.evidence.slice(0, 3).map((citation) => sourcePanel(row, citation)), button("Edit connection", () => {
+      form(row, "Edit connection", "Save connection", (edit) => {
+       field(edit, "relationshipType", "Relationship", "text", edge.relationshipType);
+       field(edit, "validFrom", "Valid from (optional)", "datetime-local", localDate(edge.validFrom), false);
+       field(edit, "validUntil", "Valid until (optional)", "datetime-local", localDate(edge.validUntil), false);
+       const select = choice(edit, "confidence", "Confidence based on this evidence", confidenceOptions(edge.confidence)); select.value = String(edge.confidence);
+      }, async (input, writeKey) => {
+       await op("relationships.put", { id: edge.id, expectedRevision: edge.revision, idempotencyKey: writeKey, fromId: edge.fromId, toId: edge.toId, relationshipType: input.relationshipType, evidence: edge.evidence, confidence: Number(input.confidence), visibility: edge.visibility, ...(isoDate(input.validFrom) ? { validFrom: isoDate(input.validFrom) } : {}), ...(isoDate(input.validUntil) ? { validUntil: isoDate(input.validUntil) } : {}) });
+       await load("entities"); message("Relationship updated with its cited source.");
+      });
+     })); node.append(row);
+    }
+    detail(node, match.chain.map((edge) => ({ relationshipType: edge.relationshipType, evidence: edge.evidence })), "Technical relationship details"); relationshipResults.append(node);
+   }
+   message(result.results.length + " relationship path" + (result.results.length === 1 ? "" : "s") + " found.");
+  });
+  const relationshipSources = el("section"); relationshipSources.setAttribute("aria-label", "Sources for new relationships"); parent.append(relationshipSources);
+  form(parent, "Create a relationship from a source", "Find source", (node) => field(node, "query", "Search evidence for the relationship"), async (value) => {
+   const result = await op("retrieval.search", { query: value.query, limit: 10, options: { mode: "keyword" } }); if (!current()) return;
+   relationshipSources.replaceChildren(); if (!result.results.length) empty(relationshipSources, "No current source matched. Try different words or import information first.");
+   for (const hit of result.results) {
+    const node = card(hit.path, hit.source || "Library source"); evidence(node, [{ text: hit.verifiedText, citation: hit.citation }]);
+    form(node, "Connect two existing identities", "Save relationship", (edit) => {
+     field(edit, "from", "From entity name or alias"); field(edit, "relationshipType", "Relationship, such as owns or works-with"); field(edit, "to", "To entity name or alias");
+     field(edit, "validFrom", "Valid from (optional)", "datetime-local", "", false); field(edit, "validUntil", "Valid until (optional)", "datetime-local", "", false);
+     const confidence = choice(edit, "confidence", "Confidence based on this evidence", confidenceOptions()); confidence.value = "0.75";
+    }, async (input, writeKey) => {
+     const [from, to] = await Promise.all([op("entities.resolve", { query: input.from }), op("entities.resolve", { query: input.to })]);
+     if (from.entities.length !== 1 || to.entities.length !== 1) { message("Each end of a relationship must match one exact existing identity. Resolve ambiguous names first.", true); return; }
+     await op("relationships.put", { idempotencyKey: writeKey, fromId: from.entities[0].id, toId: to.entities[0].id, relationshipType: input.relationshipType, evidence: [hit.citation], confidence: Number(input.confidence), ...(isoDate(input.validFrom) ? { validFrom: isoDate(input.validFrom) } : {}), ...(isoDate(input.validUntil) ? { validUntil: isoDate(input.validUntil) } : {}) });
+     await load("entities"); message("Relationship saved with its source citation.");
+    }); relationshipSources.append(node);
+   }
+  });
+ },
+ async loops(parent, current) {
+  const matches = el("section"); matches.setAttribute("aria-label", "Commitment source matches");
+  form(parent, "Track a commitment", "Find supporting evidence", (node) => field(node, "query", "Search your sources"), async (value) => {
+   const found = await op("retrieval.search", { query: value.query, limit: 10, options: { mode: "keyword" } }); matches.replaceChildren();
+   if (!found.results.length) empty(matches, "No current supporting evidence matched.");
+   for (const source of found.results) {
+    const node = card(source.path); evidence(node, [{ text: source.verifiedText, citation: source.citation }]);
+    form(node, "Commitment from this source", "Track commitment", (form) => { field(form, "title", "Commitment"); field(form, "participants", "Participants, comma separated", "text", "", false); field(form, "dueAt", "Due at (optional)", "datetime-local", "", false); }, async (value, writeKey) => {
+     await op("loops.put", { title: value.title, participants: labels(value.participants), ...(value.dueAt ? { dueAt: new Date(value.dueAt).toISOString() } : {}), evidence: [source.citation], idempotencyKey: writeKey }); await load(); message("Commitment saved with the source visibility and citation.");
+    }); matches.append(node);
+   }
+   message(found.results.length + " current source matches.");
+  }); parent.append(matches);
+  const [data, reminderManagement] = await Promise.all([op("loops.list", { limit: 100, includeStale: true }), op("reminders.owner.list", { limit: 100 })]); if (!current()) return;
+  if (!data.items.length) empty(parent, "Find a source above to track your first commitment.");
+  for (const item of data.items) {
+   const node = card(item.title || "Commitment with stale evidence"); node.prepend(badge(item.freshness));
+   node.append(el("p", item.status + (item.dueAt ? " · due " + new Date(item.dueAt).toLocaleString() : "")));
+   evidence(node, item.evidence); detail(node, item);
+   if (item.freshness === "current") {
+    const controls = [button("Edit commitment", () => {
+     const localDue = item.dueAt ? new Date(Date.parse(item.dueAt) - new Date(item.dueAt).getTimezoneOffset() * 60000).toISOString().slice(0, 16) : "";
+     form(node, "Edit commitment", "Save commitment", (edit) => {
+      field(edit, "title", "Commitment", "text", item.title);
+      field(edit, "participants", "Participants, comma separated", "text", item.participants.join(", "), false);
+      field(edit, "dueAt", "Due at (optional)", "datetime-local", localDue, false);
+     }, async (value, writeKey) => {
+      await op("loops.put", { id: item.id, expectedRevision: item.revision, title: value.title, participants: labels(value.participants), ...(value.dueAt ? { dueAt: new Date(value.dueAt).toISOString() } : {}), evidence: item.evidence.map((source) => source.citation), idempotencyKey: writeKey });
+      await load("loops"); message("Commitment updated. Its cited evidence was checked again.");
+     });
+    })];
+    if (item.status === "open") {
+     controls.push(button("Mark done", async () => { await op("loops.status", { id: item.id, expectedRevision: item.revision, status: "done", idempotencyKey: key() }); await load("loops"); message("Commitment marked done."); }));
+     controls.push(button("Cancel commitment", async () => {
+      if (!await confirmChange("Cancel this commitment?", "It will remain in your library as cancelled. Any queued reminder will be suppressed if it has not been delivered.")) return;
+      await op("loops.status", { id: item.id, expectedRevision: item.revision, status: "cancelled", idempotencyKey: key() }); await load("loops"); message("Commitment cancelled.");
+     }));
+     if (item.dueAt && reminderManagement.supported) controls.push(button("Request local reminder", async () => { await op("reminders.enqueue", { id: item.id, expectedRevision: item.revision }); await load("loops"); message("Local reminder requested for the due time."); }));
+    } else controls.push(button("Reopen commitment", async () => { await op("loops.status", { id: item.id, expectedRevision: item.revision, status: "open", idempotencyKey: key() }); await load("loops"); message("Commitment reopened after checking its cited evidence."); }));
+    actions(node, ...controls);
+   }
+   parent.append(node);
+  }
+  if (!reminderManagement.supported) parent.append(card("Local reminders unavailable", reminderManagement.limitation));
+  if (reminderManagement.items.length) {
+   const node = card("Reminder schedule and history", "These local notifications do not include commitment text. Cancelling a reminder leaves its commitment in your library.");
+   const deliveryLabels = { queued: "Scheduled", dispatching: "Sending", delivered: "Sent", uncertain: "Outcome unclear", suppressed: "Skipped" };
+   const jobLabels = { pending: "queued", running: "in progress", complete: "complete", failed: "needs attention", cancelled: "cancelled" };
+   for (const item of reminderManagement.items) {
+    const row = el("section"); row.append(el("p", item.title)); row.append(badge(deliveryLabels[item.phase] || "Status unavailable")); row.append(el("p", "Due " + new Date(item.dueAt).toLocaleString() + (jobLabels[item.jobStatus] ? " · " + jobLabels[item.jobStatus] : ""), "muted"));
+    if (item.reason === "owner_cancelled") row.append(el("p", "Cancelled by you.", "muted"));
+    else if (item.phase === "uncertain") row.append(el("p", "Manas cannot confirm whether the notification appeared. It was not sent again to avoid duplicates.", "muted"));
+    if (item.canCancel) actions(row, button("Cancel notification", async () => {
+     if (!await confirmChange("Cancel this notification?", "The commitment stays in your library. This only cancels its queued local notification.")) return;
+     const result = await op("reminders.cancel", { id: item.id }); await load("loops");
+     message(result.cancelled ? "Reminder cancelled. The commitment remains in your library." : "This reminder may already be starting. Current status: " + result.phase + ".");
+    }));
+    node.append(row);
+   }
+   parent.append(node);
+  }
+  const due = await op("reminders.list", { limit: 100 }); if (!current()) return;
+  if (due.items.length) { const node = card("Due commitments"); for (const item of due.items) node.append(el("p", item.title + " · " + item.notification.phase)); parent.append(node); }
+ },
+ async meetings(parent) {
+  form(parent, "Prepare a meeting", "Retrieve preparation", (node) => { field(node, "title", "Meeting topic", "text", "", false); field(node, "participants", "Participant names or emails, comma separated", "text", "", false); field(node, "meetingId", "Calendar document ID (optional)", "text", "", false); }, async (value, writeKey) => {
+   const brief = await op("meetings.prepare", { idempotencyKey: writeKey, ...(value.title ? { title: value.title } : {}), participants: labels(value.participants), ...(value.meetingId ? { meetingId: value.meetingId } : {}) });
+   const node = card("Meeting brief"); node.prepend(badge(brief.freshness)); node.append(el("p", brief.outcome));
+   for (const loop of brief.openLoops || []) node.append(el("p", "Open commitment: " + loop.title));
+   evidence(node, brief.evidence); for (const gap of brief.gaps || []) node.append(el("p", gap, "muted")); detail(node, brief); parent.append(node); message("Preparation saved. Evidence is revalidated whenever you retrieve it.");
+  });
+ },
+});

@@ -57,7 +57,7 @@ export async function setActiveEmbeddingModel(store: Store, model: ActiveEmbeddi
 			[JSON.stringify(normalized)],
 		);
 		// Keep the previous model's vectors available during replacement build and
-		// rollback. The embedding job selects rows by embedding_model and writes a
+		// rollback. The embedding job selects rows by model fingerprint and writes a
 		// second model's vectors without destroying the active index.
 		return { changed: true, reembeddingRequired: true };
 	});

@@ -2,8 +2,7 @@ import type { Config } from "../config";
 
 export class LocalModelConfigurationError extends Error {
  readonly code = "local_model_not_configured";
- readonly retryable = false;
- constructor(message = "Local generation is unavailable. Configure providers.generation with a running local model.", readonly suggestedFix = "Configure providers.generation with a loopback endpoint, local model, and privacy set to local.") { super(message); }
+ constructor(message = "Local generation is unavailable. Configure providers.generation with a running local model.", readonly suggestedFix = "Configure providers.generation with a loopback endpoint, local model, and privacy set to local.", readonly retryable = false, readonly retryAfterMs?: number) { super(message); }
 }
 export function assertLocalInferenceConfig(config: Config): void {
  const providers = { ...config.providers };

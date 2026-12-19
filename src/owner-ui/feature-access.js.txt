@@ -1,0 +1,135 @@
+Object.assign(render, {
+ async access(parent, current) {
+  const integrations = card("Agent integrations", "Install Manas guidance and a read-only connection for Codex or Claude Code. Hook trust and observed execution are reported separately. Capture is off unless you enable it; an agent grant never creates an owner browser session.");
+  parent.append(integrations);
+  for (const agent of ["codex", "claude-code"]) {
+   const result = await api("agents", { agent, action: "status" }); if (!current()) return;
+   const entry = card(agent === "codex" ? "Codex" : "Claude Code", "Installation, hook, and client-connection status");
+   const summarize = (label, value) => entry.append(el("p", label + ": " + value));
+   summarize("Guidance files", result.skills.configurationInstalled ? "Installed" : "Not installed");
+   summarize("Context hooks", result.hooks.hooksInstalled ? "Installed" : "Not installed");
+   summarize("Capture permission", result.hooks.captureEnabled ? "On · " + (result.hooks.grantedVisibility || []).join(", ") : "Off");
+   summarize("Hook trust", result.hooks.hookTrust || "Unknown");
+   summarize("Recent hook activity", result.hooks.hookInvocationObserved ? "Observed" : "Not observed");
+   summarize("Client connection", result.mcp.configurationInstalled && result.mcp.grantActive ? "Connected · " + (result.mcp.scope || "read") : result.mcp.configurationInstalled ? "Configuration present · access inactive" : "Not installed");
+   if (result.hooks.verification) summarize("Verification", "Passed " + new Date(result.hooks.verification.checkedAt).toLocaleString());
+   const prefs = el("fieldset"), legend = el("legend", "Optional permissions for next install"); prefs.append(legend);
+   const captureLabel = el("label"), capture = el("input"); capture.type = "checkbox"; captureLabel.append(capture, document.createTextNode(" Enable automatic conversation capture")); prefs.append(captureLabel);
+   const writeLabel = el("label"), write = el("input"); write.type = "checkbox"; writeLabel.append(write, document.createTextNode(" Allow this agent to make approved writes")); prefs.append(writeLabel);
+   const visibility = field(prefs, "visibility", "Capture visibility labels (comma separated)", "text", "personal", false); visibility.disabled = true;
+   capture.addEventListener("change", () => { visibility.disabled = !capture.checked; });
+   entry.append(prefs);
+   const settings = () => ({ agent, capture: capture.checked, write: write.checked, visibility: capture.checked ? labels(visibility.value) : [] });
+   actions(entry,
+    button("Preview changes", async () => { const preview = await api("agents", { ...settings(), action: "preview" }); detail(entry, preview, "Installation preview"); }),
+    button(result.skills.configurationInstalled || result.hooks.hooksInstalled || result.mcp.configurationInstalled ? "Install or update" : "Install", async () => {
+     const options = settings();
+     const permissionText = options.capture ? " Automatic capture will be enabled for: " + options.visibility.join(", ") + "." : " Automatic capture will remain off.";
+     if (!await confirmChange("Install Manas for " + (agent === "codex" ? "Codex" : "Claude Code") + "?", "This writes Manas-owned guidance, hook, and client configuration files. The agent receives " + (options.write ? "read and write" : "read-only") + " access to your current local brain." + permissionText + " Existing files Manas does not own are retained and cause the install to stop.")) return;
+     const installed = await api("agents", { ...options, action: "install" }); detail(entry, installed, "Installation result"); await load("access"); message("Agent integration updated. Review and trust the hook in the agent app.");
+    }, true),
+    button("Uninstall", async () => {
+     if (!await confirmChange("Uninstall Manas from " + (agent === "codex" ? "Codex" : "Claude Code") + "?", "This revokes the Manas client grant and removes unchanged Manas-owned configuration. Files that were edited are preserved. Imported information in your brain is not deleted.")) return;
+     const removed = await api("agents", { agent, action: "uninstall" }); detail(entry, removed, "Uninstall result"); await load("access"); message("Agent grant revoked. Review preserved files in the result.");
+    }));
+   detail(entry, { observations: result.hooks.observations, files: result.skills.files, client: result.mcp }, "Technical details");
+   integrations.append(entry);
+  }
+  const devices = card("Connected devices", "Optional Tailscale access to this Manas installation. Access is disabled until you preview and enable a specific device grant.");
+  try {
+   const state = await op("devices.status");
+   devices.prepend(badge(state.running ? "enabled" : state.installed ? "inactive" : "disabled"));
+   devices.append(el("p", state.receipt ? "Allowed devices: " + (state.receipt.deviceIds || []).length + " · visibility: " + ((state.receipt.visibility || []).join(", ") || "none") + " · access: " + (state.receipt.write ? "read and write" : "read only") + (state.receipt.publicFunnel ? " · public Funnel enabled" : " · private tailnet only") : "No Manas device access grant is configured."));
+   if (state.error) devices.append(el("p", state.error.message + " " + state.error.suggestedFix, "error"));
+   let peerData;
+   try { peerData = await op("devices.peers"); }
+   catch (error) { devices.append(el("p", "Device selection is unavailable: " + error.message, "muted")); }
+   if (peerData?.peers?.length) {
+    const formNode = el("section"), peerGroup = el("fieldset"); peerGroup.append(el("legend", "Devices allowed to connect"));
+    for (const peer of peerData.peers) { const label = el("label"), input = el("input"); input.type = "checkbox"; input.value = peer.id; input.dataset.deviceId = peer.id; input.checked = (state.receipt?.deviceIds || []).includes(peer.id); label.append(input, document.createTextNode(" " + peer.name + (peer.online ? " · online" : " · offline"))); peerGroup.append(label); }
+    formNode.append(peerGroup);
+    const visibilityField = field(formNode, "deviceVisibility", "Visible content labels (comma separated)", "text", state.receipt?.visibility?.join(", ") || "private", false);
+    const writeLabel = el("label"), write = el("input"); write.type = "checkbox"; writeLabel.append(write, document.createTextNode(" Allow approved write operations")); formNode.append(writeLabel);
+    const funnelLabel = el("label"), funnel = el("input"); funnel.type = "checkbox"; funnelLabel.append(funnel, document.createTextNode(" Enable public Tailscale Funnel access")); formNode.append(funnelLabel);
+    const port = field(formNode, "devicePort", "HTTPS port", "number", String(state.receipt?.httpsPort || 8443));
+    const settings = () => ({ deviceIds: [...formNode.querySelectorAll("input[data-device-id]:checked")].map((input) => input.value), visibility: labels(visibilityField.value), write: write.checked, publicFunnel: funnel.checked, httpsPort: Number(port.value) });
+    actions(formNode,
+     button("Preview access", async () => { const preview = await op("devices.preview", settings()); detail(devices, preview, "Device access preview"); if (preview.conflict) message("Tailscale has an unrelated or edited listener on this port. Manas will preserve it.", true); }),
+     button("Enable device access", async () => {
+      const options = settings(), preview = await op("devices.preview", options);
+      if (preview.conflict) { message("An unrelated or edited Tailscale listener conflicts with this setup. Manas left it unchanged.", true); detail(devices, preview, "Device access conflict"); return; }
+      const exposure = options.publicFunnel ? "This will make the Manas endpoint reachable through a public Tailscale Funnel URL. " : "This will allow only the selected devices in your tailnet. ";
+      if (!await confirmChange("Enable Manas device access?", exposure + "Selected devices: " + options.deviceIds.length + "; content labels: " + (options.visibility.join(", ") || "none") + "; permission: " + (options.write ? "read and write" : "read only") + ".")) return;
+      const result = await op("devices.enable", options); detail(devices, result, "Enabled device access"); await load("access"); message("Device access enabled for the selected grant.");
+     }, true),
+     button("Preview removal", async () => { const preview = await op("devices.disable", { preview: true }); detail(devices, preview, "Device removal preview"); }),
+     button("Disable device access", async () => {
+      if (!await confirmChange("Disable Manas device access?", "This revokes the device grant and removes the listener only if it still matches Manas-owned configuration. Edited or unrelated Tailscale listeners are preserved.")) return;
+      const result = await op("devices.disable", {}); detail(devices, result, "Disabled device access"); await load("access"); message("Device access disabled.");
+     }));
+    devices.append(formNode);
+   } else if (peerData && !peerData.peers?.length) devices.append(el("p", "No Tailscale devices are available to select."));
+  } catch (error) { devices.append(el("p", "Device access status is unavailable: " + error.message + " Install and connect Tailscale on a supported Mac to manage this feature.", "muted")); }
+  detail(devices, { platform: navigator.platform }, "Platform details"); parent.append(devices);
+  const sessions = card("Active client sessions", "Review signed-in clients for this workspace. Revoking a session signs out that client; its access credential remains active.");
+  const sessionDirectory = await op("admin.directory", {}); if (!current()) return;
+  const sessionUsers = sessionDirectory.users || [];
+  if (sessionUsers.length) form(sessions, "Create a client session", "Create session", (node) => choice(node, "userId", "Workspace user", sessionUsers.map((user) => [user.id, user.id])), async (value) => {
+   if (!await confirmChange("Create a client session for " + value.userId + "?", "This creates an eight-hour session for that workspace user. The session ID and CSRF token are shown once; anyone who receives them can act with that user’s access.")) return;
+   const result = await op("admin.session.create", { userId: value.userId }), issued = result.session;
+   const secret = card("Copy these session credentials now", "Manas will not show this session ID or CSRF token again. Store both in the client’s secure settings.");
+   secret.setAttribute("role", "region"); secret.setAttribute("aria-label", "New client session credentials, shown once");
+   const sessionId = field(secret, "sessionId", "Session ID", "password", issued.id, false), csrfToken = field(secret, "csrfToken", "CSRF token", "password", issued.csrfToken, false); sessionId.readOnly = true; csrfToken.readOnly = true; sessionId.autocomplete = "new-password"; csrfToken.autocomplete = "new-password";
+   const show = button("Show credentials", () => { const visible = sessionId.type === "text"; sessionId.type = csrfToken.type = visible ? "password" : "text"; show.textContent = visible ? "Show credentials" : "Mask credentials"; });
+   actions(secret, show, button("Copy credentials", async () => { await navigator.clipboard.writeText(JSON.stringify({ sessionId: issued.id, csrfToken: issued.csrfToken, tenantId: issued.tenantId })); message("Session credentials copied. Store them securely; do not share them."); }), button("Hide credentials", async () => { sessionId.value = ""; csrfToken.value = ""; secret.remove(); await load("access"); }));
+   sessions.prepend(secret); message("Client session created. Copy both credentials now; they will not be shown again.");
+  });
+  else sessions.append(el("p", "Add a workspace user before creating a client session.", "muted"));
+  const sessionData = await op("admin.session.list", { limit: 100 }); if (!current()) return;
+  const activeSessions = sessionData.sessions || [];
+  if (!activeSessions.length) sessions.append(el("p", "No active client sessions.", "muted"));
+  for (const session of activeSessions) {
+   const node = card("Session for " + session.userId, "Last active " + new Date(session.lastSeenAt).toLocaleString() + " · expires " + new Date(session.absoluteExpiresAt).toLocaleString());
+   node.prepend(badge("active")); detail(node, session, "Session details");
+   actions(node, button("Sign out this client…", async () => {
+    if (!await confirmChange("Sign out " + session.userId + "?", "This revokes this client session immediately. The client will need to sign in again. Its access credential and other sessions are unaffected.")) return;
+    await op("admin.session.revoke", { id: session.id, confirmation: "admin.session.revoke " + session.id, idempotencyKey: key() }); await load("access"); message("Client session revoked. The client must sign in again.");
+   }));
+   sessions.append(node);
+  }
+  parent.append(sessions);
+  const list = el("section"); list.setAttribute("aria-label", "Client access credentials");
+  form(parent, "Create client credential", "Create credential", (node) => {
+   field(node, "name", "Credential name");
+   const permissions = el("fieldset"), legend = el("legend", "Permissions"); permissions.append(legend);
+   for (const [scope, label, selected] of [["read", "Read", true], ["write", "Write", false], ["admin", "Full administration", false]]) {
+    const wrapper = el("div"), input = el("input"); input.type = "checkbox"; input.name = "scope_" + scope; input.value = scope; input.checked = selected; input.id = "scope-" + scope;
+    const title = el("label", label); title.htmlFor = input.id; wrapper.append(input, title); permissions.append(wrapper);
+   }
+   node.append(permissions);
+   field(node, "expiresAt", "Expires at (optional)", "datetime-local", "", false);
+  }, async (value) => {
+   const scopes = ["read", "write", "admin"].filter((scope) => value["scope_" + scope] === scope);
+   const result = await op("admin.token.create", { name: value.name, scopes, ...(value.expiresAt ? { expiresAt: new Date(value.expiresAt).toISOString() } : {}) });
+   const secret = card("Copy this credential now", "Manas stores only a verifier. This secret is shown once and cannot be retrieved later.");
+   secret.setAttribute("role", "region"); secret.setAttribute("aria-label", "New client credential, shown once");
+   const reveal = field(secret, "token", "Client credential", "password", result.token, false); reveal.readOnly = true; reveal.autocomplete = "new-password";
+   const showCredential = button("Show credential", () => { reveal.type = reveal.type === "password" ? "text" : "password"; showCredential.textContent = reveal.type === "text" ? "Mask credential" : "Show credential"; });
+   actions(secret, showCredential, button("Copy credential", async () => { await navigator.clipboard.writeText(result.token); message("Credential copied. Store it in your client’s secure settings."); }), button("Hide credential", () => { reveal.value = ""; secret.remove(); }));
+   parent.prepend(secret);
+   const node = card(result.record.name); node.prepend(badge("active")); node.append(el("p", "Permissions: " + result.record.scopes.join(", "))); detail(node, result.record, "Credential metadata");
+   actions(node, button("Revoke access", async () => { if (!await confirmChange("Revoke " + result.record.name + "?", "This credential will stop authorizing requests. Other client credentials are unaffected.")) return; await op("admin.token.revoke", { id: result.record.id, confirmation: "admin.token.revoke " + result.record.id, idempotencyKey: key() }); await load(); })); list.prepend(node);
+   message("Credential created. Copy it now; Manas will not show it again.");
+  });
+  parent.append(list);
+  const data = await op("admin.token.list"); if (!current()) return; const items = data.tokens || data;
+  if (!items.length) empty(list, "No client access tokens.");
+  for (const item of items) { const node = card(item.name); node.prepend(badge(item.revokedAt ? "revoked" : "active")); node.append(el("p", "Permissions: " + item.scopes.join(", "))); detail(node, item, "Credential metadata"); if (!item.revokedAt) actions(node, button("Revoke access", async () => { if (!await confirmChange("Revoke " + item.name + "?", "This credential will stop authorizing requests. Other client credentials are unaffected.")) return; await op("admin.token.revoke", { id: item.id, confirmation: "admin.token.revoke " + item.id, idempotencyKey: key() }); await load(); })); list.append(node); }
+  const audit = card("Access and change history", "Recent owner and client actions. Sensitive values are removed from event details.");
+  const appendEvents = (events) => { for (const event of events || []) { const row = card(event.action, new Date(event.createdAt).toLocaleString() + (event.subjectId ? " · " + event.subjectId : "")); detail(row, event.metadata, "Event details"); audit.append(row); } };
+  const page = await op("admin.audit.page", { limit: 50 }); appendEvents(page.events);
+  if (!(page.events || []).length) audit.append(el("p", "No audit events yet.", "muted"));
+  if (page.nextCursor) { let cursor = page.nextCursor; actions(audit, button("Load older events", async () => { const older = await op("admin.audit.page", { limit: 50, after: cursor }); appendEvents(older.events); cursor = older.nextCursor; if (!cursor) audit.querySelector(".actions")?.remove(); })); }
+  parent.append(audit);
+ }
+});

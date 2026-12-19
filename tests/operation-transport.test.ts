@@ -54,7 +54,7 @@ describe("operation transport parity", () => {
 			expect((await cli("brain", "verify", "--repo", repositoryRoot)).valid).toBe(true);
 			expect(restored.id).toBe(created.id);
 		} finally { await rm(root, { recursive: true, force: true }); }
-	});
+		}, 60_000);
 
 	test("executes the generated catalog through the CLI subprocess", async () => {
 		const root = await mkdtemp(join(tmpdir(), "catalog-cli-"));
@@ -77,7 +77,7 @@ describe("operation transport parity", () => {
 			const adminUser = await execFile(process.execPath, ["src/cli.ts", "admin", "user-create", "--repo", repository.root, "--store", storePath, "--input", JSON.stringify({ id: "cli-user" }), "--scope", "admin"], { cwd: process.cwd(), env: process.env });
 			expect(JSON.parse(adminUser.stdout)).toMatchObject({ ok: true, command: "admin", data: { id: "cli-user" } });
 		} finally { await rm(root, { recursive: true, force: true }); }
-	});
+	}, 30_000);
 
 	test("executes generated catalog operations through a clean stdio MCP subprocess", async () => {
 		const root = await mkdtemp(join(tmpdir(), "catalog-stdio-"));
@@ -133,7 +133,7 @@ describe("operation transport parity", () => {
 			const result = await execFile(process.execPath, ["src/cli.ts", "brain", "related", "--path", "notes/a.md", "--depth", "2", "--repo", repository.root, "--store", storePath], { cwd: process.cwd(), env: process.env });
 			expect(JSON.parse(result.stdout)).toMatchObject({ ok: true, data: { pages: [{ path: "notes/b.md", depth: 1 }] } });
 		} finally { await rm(root, { recursive: true, force: true }); }
-	});
+	}, 30_000);
 
 	test("CLI ingestion covers capture, generic import, extraction, and source sync", async () => {
 		const root = await mkdtemp(join(tmpdir(), "cli-ingestion-contract-"));

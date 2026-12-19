@@ -37,7 +37,12 @@ test("owner Google connection binds selected consent and registers sources witho
  expect(JSON.stringify(result)).not.toContain("private-");
  expect(authorizations).toBe(1);
  expect(stored!.refreshToken).toBe("private-refresh");
- expect((await googleSourceStatus({ ...dependencies, credentials }, owner)).sources).toHaveLength(1);
+ const initialSources = (await googleSourceStatus({ ...dependencies, credentials }, owner)).sources;
+ expect(initialSources).toHaveLength(1);
+ await dependencies.store.query("UPDATE brain_google_sources SET enabled=false,last_error=$1 WHERE id=$2", ["account_disconnected", initialSources[0]!.id]);
+ const reconnected = await registry.execute(owner, "google.accounts.connect", { clientFile: dependencies.clientFile, email: credential.email, boundaries: selections });
+ expect(reconnected).toMatchObject({ ingestionStarted: false, sources: [{ enabled: false }] });
+ expect((await googleSourceStatus({ ...dependencies, credentials }, owner)).sources[0]).toMatchObject({ enabled: false, accountConnected: true, lastError: null });
  expect(await dependencies.store.query("SELECT id FROM brain_jobs")).toHaveLength(0);
  expect(await dependencies.repository.listPages()).toHaveLength(0);
 }), 15000);

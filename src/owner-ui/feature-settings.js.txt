@@ -1,0 +1,501 @@
+Object.assign(render, {
+ async settings(parent, current) {
+  const intro = card("Settings", "Choose the Answer model that writes summaries and the Search model that finds related information. Keyword search remains available without a Search model.");
+  actions(intro, button("Model health", () => load("sources")), button("Client access", () => load("access")), button("Review changes", () => load("proposals")));
+  parent.append(intro);
+  const [settings, runtime, workData] = await Promise.all([api("settings"), api("status"), op("jobs.list", { limit: 100 })]); if (!current()) return;
+  const file = card("Active configuration", "Saved settings apply after Manas restarts. Secrets are never displayed here.");
+  file.append(el("p", "Configuration file: " + settings.filePath));
+  file.append(el("p", "Knowledge archive: " + settings.effective.archiveRoot));
+  file.append(el("p", "Operational data: " + settings.effective.stateRoot));
+  file.append(el("p", "These are the locations this installation is using now. Manas cannot move them in place from Settings. To move a library, create and verify a backup, then restore it as a separate installation; restore does not switch this installation or its active locations.", "muted"));
+  if (settings.environmentOverrides.length) file.append(el("p", "Environment overrides: " + settings.environmentOverrides.join(", ") + ". Saved changes to these values will not change the current effective settings until the overrides are removed.", "error"));
+  actions(file, button("Apply settings and restart Manas…", async () => {
+   const effect = settings.environmentOverrides.length ? "Manas will briefly stop and restart. Environment overrides will continue to control: " + settings.environmentOverrides.join(", ") + "." : "Manas will briefly stop and restart, then use the saved configuration.";
+   if (!await confirmChange("Apply settings and restart Manas?", effect + " Keep this page open while Manas restarts; you will get a fresh sign-in link when it is ready.")) return;
+   try { const task = await api("local-manager/prepare", { kind: "service.restart" }); location.assign(task.url); } catch (error) { message(error.message, true); }
+  }, true));
+  parent.append(file);
+  let previewCard;
+  const modelForm = form(parent, "Answer and Search models", "Preview settings", (node) => {
+   for (const [kind, label] of [["generation", "Answer model"], ["embedding", "Search model"]]) {
+    const provider = settings.effective.providers?.[kind] || {};
+    const group = el("fieldset"); group.append(el("legend", label));
+    const endpoint = field(group, kind + "Endpoint", label + " endpoint", "url", provider.endpoint || "", true);
+    const model = field(group, kind + "Model", label + " name", "text", provider.model || "", true);
+    const privacy = choice(group, kind + "Privacy", "Privacy", [["local", "Local"], ["hosted", "Hosted"]]); privacy.value = provider.privacy || "local";
+    const keyOverride = settings.environmentOverrides.includes(kind + ".api_key");
+    const keyStatus = el("p", keyOverride ? "An environment variable supplies this API key." : provider.keyConfigured ? "An API key is saved. Enter a new key to replace it; leave the field blank to keep it." : "No API key is saved. A key may be required by this provider.", "muted");
+    group.append(keyStatus);
+    const apiKey = field(group, kind + "ApiKey", label + " API key", "password", "", false); apiKey.autocomplete = "new-password"; apiKey.disabled = keyOverride;
+    const clearKey = field(group, kind + "ClearApiKey", "Clear the saved API key", "checkbox", "on", false);
+    clearKey.disabled = !provider.keyConfigured || keyOverride;
+    if (keyOverride) group.append(el("p", "Settings cannot replace or clear an API key supplied by the environment.", "muted"));
+    const discovery = el("div"); discovery.className = "model-discovery";
+    const discover = button("Find available models", async () => {
+     discovery.replaceChildren();
+     const result = await api("models/discover", { kind });
+     if (result.error) { discovery.append(el("p", result.error, "muted")); return; }
+     if (!result.models.length) { discovery.append(el("p", "No models were listed. Enter a model name manually.", "muted")); return; }
+     const select = el("select"); select.setAttribute("aria-label", label + " available models");
+     const placeholder = el("option", "Choose a model"); placeholder.value = ""; select.append(placeholder);
+     for (const name of result.models) { const option = el("option", name); option.value = name; select.append(option); }
+     select.addEventListener("change", () => { if (select.value) model.value = select.value; });
+     const labelNode = el("label", "Available models"); labelNode.append(select); discovery.append(labelNode);
+     if (!result.supported) discovery.append(el("p", "This provider does not support model discovery. You can still enter a model name.", "muted"));
+    });
+    discovery.append(discover); group.append(discovery);
+    if (kind === "embedding") field(group, "embeddingDimensions", "Search vector dimensions", "number", String(provider.dimensions || 768), true);
+    node.append(group);
+   }
+   const managed = field(node, "managedWrites", "Allow approved maintenance to make managed updates", "checkbox", "on", false); managed.checked = settings.effective.automation?.managedWrites === true;
+  }, async (values) => {
+   const credentials = (kind) => values[kind + "ClearApiKey"] === "on" ? { apiKey: "" } : values[kind + "ApiKey"] ? { apiKey: values[kind + "ApiKey"] } : {};
+   const patch = { providers: {
+    generation: { endpoint: values.generationEndpoint, model: values.generationModel, privacy: values.generationPrivacy, ...credentials("generation") },
+    embedding: { endpoint: values.embeddingEndpoint, model: values.embeddingModel, privacy: values.embeddingPrivacy, dimensions: Number(values.embeddingDimensions), ...credentials("embedding") },
+   }, automation: { managedWrites: values.managedWrites === "on" } };
+   const result = await api("settings/preview", { expectedRevision: settings.revision, patch });
+   previewCard?.remove(); previewCard = card("Review configuration changes", result.environmentOverrides.length ? "Some values are controlled by environment variables and will remain in effect after restart." : "Review these saved values. Manas will use them after restart.");
+   detail(previewCard, { saved: result.saved, effective: result.effective, environmentOverrides: result.environmentOverrides }, "Preview");
+   actions(previewCard, button("Save settings", async () => {
+    const applied = await api("settings/update", { expectedRevision: settings.revision, patch });
+    message(applied.environmentOverrides.length ? "Settings saved. Environment overrides still determine the active values." : "Settings saved. Restart Manas to apply them.");
+    await load("settings");
+   }, true)); parent.append(previewCard); message("Settings preview is ready.");
+  });
+  const admin = card("Advanced", "Inspect maintenance proposals and manage agent or device access.");
+  actions(admin, button("Review changes", () => load("proposals")), button("Manage client access", () => load("access")));
+  form(admin, "Secondary models", "Preview secondary models", (node) => {
+   for (const [kind, label] of [["reranking", "Reranking"], ["transcription", "Transcription"], ["extraction", "Extraction"]]) {
+    const provider = settings.effective.providers?.[kind] || {}, group = el("fieldset"); group.append(el("legend", label));
+    field(group, kind + "Endpoint", label + " endpoint", "url", provider.endpoint || "", false);
+    field(group, kind + "Model", label + " name", "text", provider.model || "", false);
+    const privacy = choice(group, kind + "Privacy", "Privacy", [["local", "Local"], ["hosted", "Hosted"]]); privacy.value = provider.privacy || "local";
+    const keyOverride = settings.environmentOverrides.includes(kind + ".api_key");
+    group.append(el("p", keyOverride ? "An environment variable supplies this API key." : provider.keyConfigured ? "An API key is saved. Enter a new key to replace it; leave the field blank to keep it." : "No API key is saved. A key may be required by this provider.", "muted"));
+    const apiKey = field(group, kind + "ApiKey", label + " API key", "password", "", false); apiKey.autocomplete = "new-password"; apiKey.disabled = keyOverride;
+    const clearKey = field(group, kind + "ClearApiKey", "Clear the saved API key", "checkbox", "on", false); clearKey.disabled = !provider.keyConfigured || keyOverride;
+    node.append(group);
+   }
+  }, async (values) => {
+   const providers = {};
+   for (const kind of ["reranking", "transcription", "extraction"]) {
+    const endpoint = values[kind + "Endpoint"], model = values[kind + "Model"];
+    if (!endpoint && !model && !settings.effective.providers?.[kind]) continue;
+    if (!endpoint || !model) throw new Error("Enter both an endpoint and model name for each configured secondary model.");
+    const credential = values[kind + "ClearApiKey"] === "on" ? { apiKey: "" } : values[kind + "ApiKey"] ? { apiKey: values[kind + "ApiKey"] } : {};
+    providers[kind] = { endpoint, model, privacy: values[kind + "Privacy"], ...credential };
+   }
+   const patch = { providers };
+   const result = await api("settings/preview", { expectedRevision: settings.revision, patch });
+   previewCard?.remove(); previewCard = card("Review secondary model changes", result.environmentOverrides.length ? "Environment overrides will remain in effect after restart." : "Review these saved secondary model settings. They take effect after restart.");
+   detail(previewCard, { saved: result.saved, effective: result.effective, environmentOverrides: result.environmentOverrides }, "Preview");
+   actions(previewCard, button("Save secondary models", async () => { await api("settings/update", { expectedRevision: settings.revision, patch }); message("Secondary model settings saved. Restart Manas to apply them."); await load("settings"); }, true));
+   admin.append(previewCard); message("Secondary model preview is ready.");
+  });
+  const health = card("Health and storage", "Check the library, search readiness, background work, and saved cache entries.");
+  const report = el("section"); report.setAttribute("aria-label", "Health and storage results"); report.setAttribute("role", "status"); report.setAttribute("aria-live", "polite"); report.setAttribute("aria-atomic", "true"); health.append(report);
+  actions(health,
+   button("Run health check", async () => {
+    report.replaceChildren(el("p", "Checking Manas…", "muted"));
+    try {
+     const result = await api("doctor"), failedJobs = result.projection?.jobs?.failed || 0, ready = result.ok && failedJobs === 0;
+     const summary = el("p", ready ? "Manas is ready. The library and search index are current." : "Manas needs attention. Review the findings below.", ready ? "success" : "error");
+     report.replaceChildren(summary);
+     report.append(el("p", result.repository.pages.active + " active library items · " + result.repository.pages.deleted + " in Trash · " + (result.projection?.current ? "Search is up to date" : "Search needs an update")));
+     const findings = [];
+     if (!result.repository.valid) findings.push("Library integrity needs attention. Review Technical details, then check a backup in Advanced before restoring anything.");
+     if (result.projection && !result.projection.current) findings.push("Search has not caught up with the latest library changes. Use Update searchable content in Search maintenance.");
+     if ((result.projection?.jobs?.failed || 0) > 0) findings.push((result.projection.jobs.failed) + " background tasks need attention. Open Activity to retry or cancel them.");
+     if (findings.length) { const list = el("ul"); for (const finding of findings) list.append(el("li", finding)); report.append(list); }
+     detail(report, result, "Technical details");
+     message(ready ? "Health check complete. Manas is ready." : "Health check found items that need attention.");
+    } catch (error) { report.replaceChildren(el("p", error.message, "error")); message("Health check could not finish.", true); }
+   }, true),
+   button("Verify library integrity", async () => {
+    report.replaceChildren(el("p", "Verifying the library…", "muted"));
+    try {
+     const result = await op("integrity.check"), valid = result.repository?.valid === true;
+     report.replaceChildren(el("p", valid ? "Library integrity verified." : "The library needs attention.", valid ? "success" : "error"));
+     if (!valid && result.repository?.issues?.length) report.append(el("p", result.repository.issues.length + " integrity findings are available in Technical details.", "error"));
+     detail(report, result, "Technical details"); message(valid ? "Library integrity verified." : "Library integrity needs attention.", !valid);
+    } catch (error) { report.replaceChildren(el("p", error.message, "error")); message("Library integrity check could not finish.", true); }
+   }),
+   button("Inspect saved cache", async () => {
+    report.replaceChildren(el("p", "Checking saved cache entries…", "muted"));
+    try {
+     const result = await op("cache.inspect");
+     report.replaceChildren(el("p", result.entries + " cache entries for the active brain."));
+     detail(report, result, "Technical details"); message("Cache check complete.");
+    } catch (error) { report.replaceChildren(el("p", error.message, "error")); message("Cache check could not finish.", true); }
+   }));
+  admin.append(health);
+  const maintenance = card("Search maintenance", "Keep the library searchable. These jobs run in the background and can be followed or cancelled in Activity.");
+  const search = runtime.search || {}, coverage = search.embeddingCoverage || { totalChunks: 0, coveredChunks: 0 }, processing = search.processing || {};
+  maintenance.append(el("p", "Search index: " + (runtime.projectionCurrent ? "Up to date" : "Needs update") + " · " + runtime.primaryDocuments + " library items"));
+  maintenance.append(el("p", "Search model: " + (search.embeddingModel || "Not configured; keyword search is available") + (search.embeddingModel ? " · " + coverage.coveredChunks + " of " + coverage.totalChunks + " text chunks have embeddings" : "")));
+  maintenance.append(el("p", "Content labels: " + (search.labelingModel || "No Answer model configured") + " · " + (processing["labeling.complete"] || 0) + " items labeled" + ((processing["labeling.pending"] || processing["labeling.failed"]) ? " · " + (processing["labeling.pending"] || 0) + " waiting · " + (processing["labeling.failed"] || 0) + " need attention" : ""), "muted"));
+  const searchJobs = (workData.jobs || workData).filter((item) => ["indexing", "projection", "embedding", "brain-backfill", "topic-labeling"].includes(item.type)).slice(0, 4);
+  if (searchJobs.length) maintenance.append(el("p", "Recent work: " + searchJobs.map((item) => friendlyJob(item.type) + " · " + item.status + (item.progress?.phase ? " · " + item.progress.phase : "") + (typeof item.progress?.scanned === "number" && typeof item.progress?.embedded === "number" ? " · " + item.progress.embedded + " of " + item.progress.scanned + " chunks" : "")).join("; "), "muted"));
+  const actionsList = [button("Update searchable content", async () => { const runId = key(); const result = await op("projection.rebuild.enqueue", { idempotencyKey: runId }); message(result.resumed || result.status === "running" ? "Search update is already in progress. Follow it in Activity." : result.status === "complete" ? "Search update already finished for the current library revision." : result.status === "failed" ? "Search update needs attention. Open Activity to retry it." : "Search update queued. Follow progress in Activity."); await load("activity"); }, true)];
+  const embedButton = button("Generate Search embeddings", async () => { const runId = key(); const result = await op("projection.embed.enqueue", { idempotencyKey: runId }); message(result.resumed || result.status === "running" ? "Search embeddings are already being generated. Follow progress in Activity." : result.status === "complete" ? "Search embeddings already cover this library revision." : result.status === "failed" ? "Search embedding work needs attention. Open Activity to retry it." : "Search update and embedding work queued. Follow progress in Activity."); await load("activity"); });
+  embedButton.disabled = !search.embeddingModel;
+  actionsList.push(embedButton);
+  const labelsButton = button("Label existing content", async () => { await op("brain.backfill", { batchSize: 32, runId: key() }); message("Content labeling queued. Follow progress in Activity."); await load("activity"); });
+  labelsButton.disabled = !search.labelingModel;
+  actionsList.push(labelsButton, button("View Activity", () => load("activity")));
+  actions(maintenance, ...actionsList);
+  if (!search.embeddingModel) maintenance.append(el("p", "Add a Search model in Settings before generating embeddings. Keyword search continues to work.", "muted"));
+  if (!search.labelingModel) maintenance.append(el("p", "Add an Answer model in Settings before labeling existing content.", "muted"));
+  parent.append(maintenance);
+  const recovery = card("Verify a backup", "Choose a Manas backup folder to check its file hashes and brain identity. Credentials are not included in backups.");
+  const selectedPath = el("p", "No backup selected.", "muted"); recovery.append(selectedPath);
+  let backupPath = "";
+  actions(recovery,
+   button("Choose backup folder…", async () => { const chosen = await api("choose-path", { kind: "folder" }); if (!chosen.supported) { message("Folder selection is unavailable on this platform.", true); return; } if (!chosen.path) { message("No folder selected."); return; } backupPath = chosen.path; selectedPath.textContent = backupPath; }),
+   button("Verify backup", async () => {
+    if (!backupPath) { message("Choose a backup folder first.", true); return; }
+    try { const result = await op("backup.verify", { backupPath }); const verified = card("Backup verified", new Date(result.createdAt).toLocaleString() + " · " + result.entries.length + " files and folders · credentials excluded"); detail(verified, result, "Technical details"); recovery.querySelector(".verification-result")?.remove(); verified.classList.add("verification-result"); recovery.append(verified); message("Backup integrity and brain identity verified."); }
+    catch { message("Manas could not verify this backup. Choose a folder containing a complete Manas backup and try again.", true); }
+   }, true));
+  const backupName = field(recovery, "backupName", "New backup folder name", "text", "manas-backup-" + new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19), true);
+  const backupParent = field(recovery, "backupParent", "Backup destination parent folder", "text", "", false); backupParent.readOnly = true;
+  recovery.append(el("p", "If a backup is interrupted, restart Manas and retry with the same folder name. Manas resumes verified files when the sources have not changed.", "muted"));
+  actions(recovery, button("Choose destination…", async () => { const chosen = await api("choose-path", { kind: "folder" }); if (chosen.path) backupParent.value = chosen.path; }), button("Create backup…", async () => {
+   if (!backupParent.value) { message("Choose where to save the backup.", true); return; }
+   const destination = backupParent.value.replace(/\/$/u, "") + "/" + backupName.value;
+   if (!await confirmChange("Create a full Manas backup?", "Manas will stop briefly, create a new backup at " + destination + ", then restart the original service. Backups do not include credentials.")) return;
+   try { const task = await api("local-manager/prepare", { kind: "backup.create", destinationParent: backupParent.value, directoryName: backupName.value }); location.assign(task.url); }
+   catch (error) { message(error.message, true); }
+  }, true));
+  const restore = card("Restore into a new installation", "Restore never replaces the current installation. The restored credentials and clients are revoked, schedules remain paused, and queued work needs review.");
+  const restoreBackup = field(restore, "restoreBackup", "Verified backup folder", "text", "", false); restoreBackup.readOnly = true;
+  const restoreParent = field(restore, "restoreParent", "New installation parent folder", "text", "", false); restoreParent.readOnly = true;
+  const restoreName = field(restore, "restoreName", "New installation folder name", "text", "manas-restored-" + new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19), true);
+  actions(restore,
+   button("Choose backup…", async () => { const chosen = await api("choose-path", { kind: "folder" }); if (chosen.path) restoreBackup.value = chosen.path; }),
+   button("Choose destination…", async () => { const chosen = await api("choose-path", { kind: "folder" }); if (chosen.path) restoreParent.value = chosen.path; }),
+   button("Restore to new installation…", async () => {
+    if (!restoreBackup.value || !restoreParent.value) { message("Choose the backup and a destination parent folder.", true); return; }
+    let preview; try { preview = await op("backup.verify", { backupPath: restoreBackup.value }); } catch { message("The selected folder is not a complete verified Manas backup.", true); return; }
+    if (!await confirmChange("Create a separate restored installation?", "This copies " + preview.entries.length + " backup entries to a new location. The current installation stays active and unchanged. Restored credentials are revoked, schedules are paused, and a fresh owner sign-in is required.")) return;
+    try { const task = await api("local-manager/prepare", { kind: "backup.restore", backupPath: restoreBackup.value, destinationParent: restoreParent.value, directoryName: restoreName.value }); location.assign(task.url); }
+    catch (error) { message(error.message, true); }
+   }, true));
+  recovery.append(restore);
+  const migration = card("Move an archive to a Manas brain", "Copy the current legacy archive into a separate brain, compare search results, then switch only after explicit approval. The source archive stays preserved.");
+  const migrationSource = field(migration, "migrationSource", "Legacy archive folder", "text", "", false); migrationSource.readOnly = true;
+  const migrationParent = field(migration, "migrationParent", "New brain parent folder", "text", "", false); migrationParent.readOnly = true;
+  const migrationName = field(migration, "migrationName", "New brain folder name", "text", "manas-brain-" + new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19), true);
+  const migrationState = el("section"); migrationState.setAttribute("aria-label", "Archive migration progress and review"); migration.append(migrationState);
+  const migrationKey = "manas.archiveMigrationId";
+  let migrationId = localStorage.getItem(migrationKey) || "";
+  const renderMigration = async (id) => {
+   const state = await api("migration/status", { migrationId: id }); if (!current()) return;
+   migrationState.replaceChildren();
+   const summary = card("Migration " + state.status, state.sourceFiles + " files · " + state.pages + " pages · " + state.copied + " copied");
+   detail(summary, { id: state.id, source: state.source, target: state.target, commit: state.commit }, "Technical details");
+   migrationState.append(summary);
+   if (state.status !== "verified") actions(summary, button("Copy archive to new brain…", async () => {
+    if (!await confirmChange("Copy this archive?", "Manas will stop its service, copy and verify " + state.sourceFiles + " files in a new brain, then restart the current installation. It will not switch your active library.")) return;
+    try { const task = await api("local-manager/prepare", { kind: "migration.resume", migrationId: state.id }); location.assign(task.url); } catch (error) { message(error.message, true); }
+   }, true));
+   if (state.status === "verified") {
+    const active = state.selection?.mode === "canonical" && state.selection?.migrationId === state.id;
+    const shadow = state.shadow;
+    summary.append(el("p", active ? "This brain is active." : state.selection?.mode === "canonical" ? "Another canonical brain is active." : "The legacy archive is still active."));
+    if (!active) {
+     const queriesLabel = el("label", "Search questions to compare, one per line"); const queries = el("textarea"); queries.rows = 4; queries.setAttribute("aria-label", "Search questions to compare, one per line"); queries.value = "recent project\nimportant decisions\nmeeting notes"; queriesLabel.append(queries); summary.append(queriesLabel);
+     actions(summary, button("Compare search results", async () => {
+      const list = queries.value.split("\n").map((value) => value.trim()).filter(Boolean);
+      try { const result = await api("migration/shadow", { migrationId: state.id, queries: list }); await renderMigration(state.id); message(result.equal ? "Search results match for every question." : "Search differs for one or more questions. Review each result before switching."); }
+      catch (error) { message(error.message, true); }
+     }));
+     if (!shadow) summary.append(el("p", "Compare search results before switching to this brain.", "muted"));
+     else {
+      const comparison = card(shadow.equal ? "Search comparison matches" : "Search comparison has differences", shadow.queries.length + " questions compared.");
+      for (const item of shadow.queries) comparison.append(el("p", item.query + " · " + (item.equal ? "matching results" : "different results")));
+      detail(comparison, shadow, "Technical details"); summary.append(comparison);
+      let accept = false;
+      if (!shadow.equal) { const label = el("label"); const input = el("input"); input.type = "checkbox"; label.append(input, el("span", " I understand and accept these search differences.")); summary.append(label); input.addEventListener("change", () => { accept = input.checked; }); }
+      actions(summary, button("Activate this brain…", async () => {
+       if (!shadow.equal && !accept) { message("Review the search differences and check the acceptance box before switching.", true); return; }
+       const consequence = "Manas will switch the active knowledge location to the verified brain and restart. The legacy archive and backup remain preserved.";
+       if (!await confirmChange("Activate this brain?", consequence + (shadow.equal ? "" : " You are accepting search differences."))) return;
+       try { const task = await api("local-manager/prepare", { kind: "migration.activate", migrationId: state.id, expectedCommit: state.commit, acceptShadowDifferences: accept }); location.assign(task.url); } catch (error) { message(error.message, true); }
+      }, true));
+     }
+    } else actions(summary, button("Return to legacy archive…", async () => {
+     if (!await confirmChange("Return to the legacy archive?", "Manas will switch back to the legacy archive and restart. The migrated brain remains preserved.")) return;
+     try { const task = await api("local-manager/prepare", { kind: "migration.rollback", migrationId: state.id }); location.assign(task.url); } catch (error) { message(error.message, true); }
+    }, true));
+   }
+   actions(summary, button("Forget this migration in this browser", () => { localStorage.removeItem(migrationKey); migrationId = ""; migrationState.replaceChildren(); message("Saved migration reference cleared. Migration files remain unchanged."); }));
+  };
+  actions(migration,
+   button("Choose legacy archive…", async () => { const chosen = await api("choose-path", { kind: "folder" }); if (!chosen.supported) { message("Folder selection is unavailable on this platform.", true); return; } if (chosen.path) migrationSource.value = chosen.path; }),
+   button("Choose destination…", async () => { const chosen = await api("choose-path", { kind: "folder" }); if (!chosen.supported) { message("Folder selection is unavailable on this platform.", true); return; } if (chosen.path) migrationParent.value = chosen.path; }),
+   button("Preview archive migration", async () => {
+    if (!migrationSource.value || !migrationParent.value) { message("Choose the legacy archive and a destination folder first.", true); return; }
+    try {
+     const preview = await api("migration/preview", { sourcePath: migrationSource.value, targetParent: migrationParent.value, directoryName: migrationName.value });
+     migrationId = preview.id; localStorage.setItem(migrationKey, migrationId);
+     await renderMigration(migrationId); message("Archive migration preview is ready. Review its contents before copying.");
+    } catch (error) { message(error.message, true); }
+   }));
+  if (migrationId) void renderMigration(migrationId).catch((error) => { migrationState.replaceChildren(card("Saved migration unavailable", "Choose a new archive preview or clear this saved reference.")); message(error.message, true); });
+  recovery.append(migration);
+  const service = card("Manas service", "Stop or remove the service from a separate maintenance page. Edited or unrelated LaunchAgents are preserved.");
+  if (navigator.platform.toLowerCase().includes("mac")) {
+   try {
+    const status = await api("service/status"), preview = await api("service/removal-preview"), installPreview = await api("service/installation-preview");
+    service.prepend(badge(status.loaded ? "running" : status.installed ? "stopped" : "not installed"));
+    service.append(el("p", status.owned ? "Manas owns the installed service configuration." : status.installed ? "The installed service is edited or not owned by Manas." : "No installed service configuration was found."));
+    if (!installPreview.canApply) service.append(el("p", installPreview.reason || "Service installation is unavailable from this Manas process.", "muted"));
+    actions(service, button("Stop Manas…", async () => {
+     if (!await confirmChange("Stop Manas?", "Manas will stop its background service and keep this separate task page open. Use Start Manas on that page when you are ready to resume it.")) return;
+     try { const task = await api("local-manager/prepare", { kind: "service.stop" }); location.assign(task.url); } catch (error) { message(error.message, true); }
+    }, true), button("Preview installation or update", async () => {
+     const latest = await api("service/installation-preview"); detail(service, latest, "Technical details");
+     if (!latest.canApply) { message(latest.reason || "Refresh Settings to review the service prerequisite.", true); return; }
+     const needsAction = !latest.installed || latest.changed || !latest.loaded;
+     if (!needsAction) { message("Manas service is already installed and up to date."); return; }
+     const action = !latest.installed ? "Install Manas service" : latest.changed ? "Update Manas service" : "Start Manas service";
+     actions(service, button(action + "…", async () => {
+      if (!await confirmChange(action + "?", "Manas will briefly stop, apply the exact service preview shown in Technical details, and start the service. If its ownership or contents changed after preview, Manas will preserve it and ask you to review again.")) return;
+      try { const task = await api("local-manager/prepare", { kind: "service.install", fingerprint: latest.fingerprint }); location.assign(task.url); } catch (error) { message(error.message, true); }
+     }, true));
+    }), button("Preview removal", async () => { const latest = await api("service/removal-preview"); detail(service, latest, "Removal preview"); }), button("Remove Manas service…", async () => {
+     if (!preview.wouldRemove) { message("Manas will preserve this service because its ownership could not be verified.", true); return; }
+     if (!await confirmChange("Remove the Manas background service?", "This unloads and removes the exact owned LaunchAgent. Your brain, operational data, and CLI remain on disk.")) return;
+     try { const task = await api("local-manager/prepare", { kind: "service.uninstall" }); location.assign(task.url); } catch (error) { message(error.message, true); }
+    }, true));
+   } catch { service.append(el("p", "LaunchAgent status is unavailable. The service may be unsupported or its installation could not be inspected.", "muted")); }
+  } else service.append(el("p", "LaunchAgent installation and removal are available only on macOS.", "muted"));
+  recovery.append(service);
+  admin.append(recovery);
+  const people = el("details", undefined, "card");
+  people.append(el("summary", "People, workspaces, and client registrations"), el("p", "Manage the current tenant's users, brains, groups, visibility grants, source registrations, and OAuth clients. Client secrets are never shown in this directory. Creating a tenant does not switch the active workspace; this directory remains scoped to the current tenant."));
+  try {
+   const directory = await op("admin.directory"); if (!current()) return;
+   if (directory.tenant) people.append(el("p", "Current tenant: " + directory.tenant.name + " · " + directory.tenant.id));
+   else people.append(el("p", "This installation has no named tenant record. These controls remain scoped to the active tenant.", "muted"));
+   const tenantOptions = await api("admin/tenants");
+   if (tenantOptions.tenants.length > 1) {
+    const selector = choice(people, "tenantId", "Tenant to manage", tenantOptions.tenants.map((tenant) => [tenant.id, tenant.name + " · " + tenant.id])); selector.value = tenantOptions.selectedTenantId;
+    selector.addEventListener("change", async () => { await api("admin/tenant/select", { tenantId: selector.value }); await load("settings"); message("Administration view changed to the selected tenant. Content workflows stay on the active local brain."); });
+   }
+   const list = (title, rows, renderRow) => {
+    const section = el("section"); section.setAttribute("aria-label", title); section.append(el("h3", title));
+    if (!rows?.length) section.append(el("p", "None yet.", "muted"));
+    else { const ul = el("ul"); for (const row of rows) { const li = el("li"), rendered = renderRow(row); if (rendered instanceof Node) li.append(rendered); else li.textContent = rendered; ul.append(li); } section.append(ul); }
+    people.append(section);
+   };
+   const revokeMembership = async (membership) => {
+    const tenantLevel = !membership.brainId, operation = "admin.membership.revoke";
+    const targetId = tenantLevel ? "membership:t:" + encodeURIComponent(membership.userId) : "membership:b:" + encodeURIComponent(membership.brainId) + ":" + encodeURIComponent(membership.userId);
+    const scope = tenantLevel ? "tenant access" : "access to brain " + membership.brainId;
+    if (!await confirmChange("Revoke " + scope + "?", "This removes " + membership.userId + "’s " + scope + ". The last owner of a tenant or brain cannot be removed.")) return;
+    await op(operation, { userId: membership.userId, ...(membership.brainId ? { brainId: membership.brainId } : {}), confirmation: operation + " " + targetId, idempotencyKey: key() });
+    await load("settings"); message("Membership revoked.");
+   };
+   const removeGroupMember = async (member) => {
+    const operation = "admin.group.member-remove", targetId = "group-member:" + encodeURIComponent(member.groupId) + ":" + encodeURIComponent(member.userId);
+    if (!await confirmChange("Remove group member?", "This removes " + member.userId + " from group " + member.groupId + ". Group-based visibility will no longer apply.")) return;
+    await op(operation, { groupId: member.groupId, userId: member.userId, confirmation: operation + " " + targetId, idempotencyKey: key() });
+    await load("settings"); message("Group member removed.");
+   };
+   list("Users", directory.users, (item) => item.id);
+   list("Brains", directory.brains, (item) => item.name + " · " + item.id + (item.canonicalRemote ? " · " + item.canonicalRemote : ""));
+   list("Tenant memberships", directory.tenantMemberships, (item) => { const row = el("div"); row.append(el("span", item.userId + " · " + item.role + " · visibility: " + (item.visibilityLabels.join(", ") || "none"))); actions(row, button("Revoke tenant access…", () => revokeMembership(item))); return row; });
+   list("Brain memberships", directory.brainMemberships, (item) => { const row = el("div"); row.append(el("span", item.userId + " · " + item.brainId + " · " + item.role + " · visibility: " + (item.visibilityLabels.join(", ") || "none"))); actions(row, button("Revoke brain access…", () => revokeMembership(item))); return row; });
+   list("Groups", directory.groups, (item) => item.name + " · " + item.id);
+   list("Group members", directory.groupMembers, (item) => { const row = el("div"); row.append(el("span", item.groupId + " · " + item.userId)); actions(row, button("Remove from group…", () => removeGroupMember(item))); return row; });
+   list("Visibility grants", directory.visibilityGrants, (item) => item.brainId + " · " + item.subjectType + " " + item.subjectId + " can see " + item.label);
+   people.append(el("p", "Source registrations describe adapter metadata. Connection-level sync controls live under Connections; changing this catalog status does not delete imported content.", "muted"));
+   list("Registered sources", directory.sources, (item) => {
+    const row = el("div");
+    row.append(el("span", item.id + " · " + item.kind + " " + item.version + " · " + (item.enabled ? "registration enabled" : "registration disabled") + " · brain " + item.brainId));
+    const targetEnabled = !item.enabled;
+    actions(row, button(targetEnabled ? "Enable registration" : "Disable registration", async () => {
+     const action = targetEnabled ? "Enabling" : "Disabling";
+     if (!await confirmChange(action + " source registration?", "This changes this catalog entry's registration status only. Imported content is preserved; use Connections for sync controls.")) return;
+     await op("sources.enable", { id: item.id, enabled: targetEnabled, confirmation: "sources.enable " + item.id, idempotencyKey: key() });
+     await load("settings"); message("Source registration " + (targetEnabled ? "enabled" : "disabled") + ".");
+    }));
+    const editor = el("details"); editor.append(el("summary", "Edit source registration " + item.id));
+    form(editor, "Source registration details", "Save registration", (node) => {
+     const kinds = [["filesystem", "Local folder"], ["google", "Google source"], ["web-chat", "Web chat"], ["custom", "Custom adapter"]];
+     if (!kinds.some(([kind]) => kind === item.kind)) kinds.push([item.kind, item.kind]);
+     field(node, "id", "Source ID", "text", item.id, true).readOnly = true;
+     choice(node, "brainId", "Brain", directory.brains.map((brain) => [brain.id, brain.name + " · " + brain.id])).value = item.brainId;
+     field(node, "version", "Adapter version", "text", item.version);
+     choice(node, "kind", "Source type", kinds).value = item.kind;
+     field(node, "compatibility", "Compatibility details (JSON)", "textarea", JSON.stringify(item.compatibility, null, 2), false);
+    }, async (value) => {
+     let compatibility;
+     try { compatibility = value.compatibility ? JSON.parse(value.compatibility) : {}; } catch { throw new Error("Compatibility details must be valid JSON."); }
+     if (!compatibility || Array.isArray(compatibility) || typeof compatibility !== "object") throw new Error("Compatibility details must be a JSON object.");
+     await op("admin.source.register", { id: item.id, brainId: value.brainId, version: value.version, kind: value.kind, compatibility });
+     await load("settings"); message("Source registration updated.");
+    });
+    row.append(editor);
+    return row;
+   });
+   for (const client of directory.oauthClients || []) {
+    const row = card(client.name + " · " + client.id, (client.publicClient ? "Public client" : "Confidential client") + " · scopes: " + client.scopes.join(", ") + (client.revokedAt ? " · revoked" : " · active"));
+    row.append(el("p", "Redirects: " + client.redirectUris.join(", "), "muted"));
+    if (!client.revokedAt) actions(row, button("Revoke OAuth client…", async () => {
+     if (!await confirmChange("Revoke " + client.name + "?", "This stops new authorization and token exchange for client " + client.id + ". Existing client credentials will no longer work.")) return;
+     await op("admin.oauth-client.revoke", { id: client.id, confirmation: "admin.oauth-client.revoke " + client.id, idempotencyKey: key() });
+     await load("settings"); message("OAuth client revoked.");
+    }));
+    people.append(row);
+   }
+   form(people, "Create a user record", "Create user", (node) => field(node, "id", "User ID"), async (value) => { await op("admin.user.create", { id: value.id }); await load("settings"); message("User record created."); });
+   form(people, "Create a tenant", "Create tenant", (node) => { field(node, "id", "Tenant ID"); field(node, "name", "Tenant name"); field(node, "ownerUserId", "Existing owner user ID"); }, async (value) => { await op("admin.tenant.create", { id: value.id, name: value.name, ownerUserId: value.ownerUserId }); await api("admin/tenant/select", { tenantId: value.id }); await load("settings"); message("Tenant created and selected for administration."); });
+   form(people, "Create a brain", "Create brain", (node) => { field(node, "id", "Brain ID"); field(node, "name", "Brain name"); field(node, "canonicalRemote", "Canonical Git remote (optional)", "url", "", false); }, async (value) => { await op("admin.brain.create", { id: value.id, name: value.name, ...(value.canonicalRemote ? { canonicalRemote: value.canonicalRemote } : {}) }); await load("settings"); message("Brain created in the current tenant."); });
+   form(people, "Grant membership", "Grant access", (node) => { field(node, "userId", "User ID"); field(node, "brainId", "Brain ID (leave blank for tenant access)", "text", "", false); choice(node, "role", "Role", [["member", "Member"], ["admin", "Administrator"], ["owner", "Owner"]]); field(node, "visibilityLabels", "Visibility labels (comma separated)", "text", "private", false); }, async (value) => { await op("admin.membership.grant", { userId: value.userId, ...(value.brainId ? { brainId: value.brainId } : {}), role: value.role, visibilityLabels: labels(value.visibilityLabels) }); await load("settings"); message("Membership granted with the selected role and visibility labels."); });
+   form(people, "Create a group", "Create group", (node) => { field(node, "id", "Group ID"); field(node, "name", "Group name"); }, async (value) => { await op("admin.group.create", { id: value.id, name: value.name }); await load("settings"); message("Group created."); });
+   form(people, "Add a group member", "Add member", (node) => { field(node, "groupId", "Group ID"); field(node, "userId", "User ID"); }, async (value) => { await op("admin.group.member-add", { groupId: value.groupId, userId: value.userId }); await load("settings"); message("User added to the group."); });
+   form(people, "Grant visibility", "Grant visibility", (node) => { field(node, "brainId", "Brain ID"); choice(node, "subjectType", "Grant to", [["user", "User"], ["group", "Group"], ["tenant", "Current tenant"]]); field(node, "subjectId", "User or group ID (not needed for current tenant)", "text", "", false); field(node, "label", "Visibility label"); }, async (value) => { const subjectId = value.subjectType === "tenant" ? directory.tenant?.id : value.subjectId; if (!subjectId) throw new Error(value.subjectType === "tenant" ? "The active tenant ID is unavailable." : "Enter a user or group ID."); await op("admin.visibility.grant", { brainId: value.brainId, subjectType: value.subjectType, subjectId, label: value.label }); await load("settings"); message("Visibility grant saved."); });
+   form(people, "Register a source adapter", "Register source", (node) => { field(node, "id", "Source ID"); field(node, "brainId", "Brain ID"); field(node, "version", "Adapter version", "text", "1"); choice(node, "kind", "Source type", [["filesystem", "Local folder"], ["google", "Google source"], ["web-chat", "Web chat"], ["custom", "Custom adapter"]]); field(node, "compatibility", "Compatibility details (JSON)", "textarea", "{}", false); }, async (value) => { let compatibility; try { compatibility = value.compatibility ? JSON.parse(value.compatibility) : {}; } catch { throw new Error("Compatibility details must be valid JSON."); } if (!compatibility || Array.isArray(compatibility) || typeof compatibility !== "object") throw new Error("Compatibility details must be a JSON object."); await op("admin.source.register", { id: value.id, brainId: value.brainId, version: value.version, kind: value.kind, compatibility }); await load("settings"); message("Source adapter registered."); });
+   form(people, "Register an OAuth client", "Register client", (node) => {
+    field(node, "id", "Client ID"); field(node, "name", "Client name"); field(node, "redirectUris", "Allowed redirect URLs (one per line)", "textarea");
+    const group = el("fieldset"); group.append(el("legend", "Client permissions"));
+    for (const [scope, selected] of [["read", true], ["write", false], ["admin", false]]) { const label = el("label"), input = el("input"); input.type = "checkbox"; input.name = "scope_" + scope; input.value = scope; input.checked = selected; label.append(input, document.createTextNode(" " + scope)); group.append(label); }
+    node.append(group); choice(node, "clientType", "Client type", [["public", "Public client (recommended)"], ["confidential", "Confidential client"]]);
+   }, async (value) => {
+    const scopes = ["read", "write", "admin"].filter((scope) => value["scope_" + scope] === scope);
+    if (!scopes.length) throw new Error("Select at least one client permission.");
+    const redirectUris = value.redirectUris.split(String.fromCharCode(10)).map((uri) => uri.trim()).filter(Boolean);
+    if (!redirectUris.length) throw new Error("Add at least one allowed redirect URL.");
+    const clientSecret = value.clientType === "confidential" ? Array.from(crypto.getRandomValues(new Uint8Array(32)), (byte) => byte.toString(16).padStart(2, "0")).join("") : undefined;
+    await op("admin.oauth-client.create", { id: value.id, name: value.name, redirectUris, scopes, publicClient: value.clientType === "public", ...(clientSecret ? { clientSecret } : {}) });
+    await load("settings");
+    if (clientSecret) {
+     const secret = card("Copy this OAuth client secret now", "Manas stores only a verifier. This confidential client secret is shown once and cannot be retrieved later.");
+     const reveal = field(secret, "oauthSecret", "Client secret", "password", clientSecret, false); reveal.readOnly = true; reveal.autocomplete = "new-password";
+     const showSecret = button("Show secret", () => { reveal.type = reveal.type === "password" ? "text" : "password"; showSecret.textContent = reveal.type === "text" ? "Mask secret" : "Show secret"; });
+     actions(secret, showSecret, button("Copy secret", async () => { await navigator.clipboard.writeText(clientSecret); message("OAuth client secret copied. Store it in the client’s secure settings."); }), button("Hide secret", () => { reveal.value = ""; secret.remove(); }));
+     $("content").prepend(secret); message("Confidential OAuth client registered. Copy its secret now; Manas will not show it again.");
+    } else message("Public OAuth client registered. No client secret is required.");
+   });
+  } catch (error) { people.append(el("p", "Administration directory is unavailable: " + error.message, "muted")); }
+  admin.append(people);
+  try {
+   const [skillData, feedbackData] = await Promise.all([op("skills.list", {}), op("skills.feedback.list", { limit: 100 })]); if (!current()) return;
+   const skills = card("Agent skill guidance", "Review the pinned skills available to connected agents, check compatibility, and record when guidance helps. Proposal actions create drafts only; they do not install or change an agent.");
+   for (const skill of skillData) {
+    const item = card(skill.id + " · " + skill.version, skill.purpose); item.prepend(badge(skill.authority + " access"));
+    item.append(el("p", "Compatible agents: " + skill.agents.join(", "), "muted"));
+    detail(item, { inputs: skill.inputs, outputs: skill.outputs, operations: skill.operations, compatibility: skill.compatibility, acceptanceTest: skill.acceptanceTest }, "Technical details");
+    const agent = choice(item, "agent", "Agent", skill.agents.map((name) => [name, name]));
+    const outcome = el("section"); outcome.setAttribute("aria-label", skill.id + " compatibility and proposal"); item.append(outcome);
+    actions(item,
+     button("Check compatibility", async () => {
+      try { const resolved = await op("skills.resolve", { id: skill.id, agent: agent.value, version: skill.version }); outcome.replaceChildren(card("Compatible skill", resolved.id + " · " + resolved.version + " is available for " + agent.value + ".")); message("Skill compatibility confirmed."); }
+      catch (error) { outcome.replaceChildren(el("p", error.message, "error")); message("Skill compatibility could not be confirmed.", true); }
+     }),
+     button("Prepare adapter draft", async () => {
+      try { const proposal = await op("skills.propose", { id: skill.id, agent: agent.value, version: skill.version, changes: "Prepare an adapter draft for " + agent.value + "." }); outcome.replaceChildren(card("Adapter draft prepared", "This draft requires approval. It has not been installed or applied.")); detail(outcome, proposal, "Technical draft"); message("Adapter draft prepared; no agent files changed."); }
+      catch (error) { outcome.replaceChildren(el("p", error.message, "error")); message("Could not prepare the adapter draft.", true); }
+     }));
+    skills.append(item);
+   }
+   form(skills, "Record skill usage", "Save feedback", (node) => {
+    choice(node, "skillId", "Skill", skillData.map((skill) => [skill.id, skill.id + " · " + skill.version]));
+    const selectedSkill = skillData[0]; choice(node, "agent", "Agent", (selectedSkill?.agents || []).map((name) => [name, name]));
+    choice(node, "outcome", "How the skill was used", [["used", "Used successfully"], ["volunteered", "Offered without being requested"], ["rejected", "Rejected or not useful"]]);
+    field(node, "confidence", "Confidence (optional, 0 to 1)", "number", "", false);
+   }, async (value) => {
+    const skill = skillData.find((entry) => entry.id === value.skillId);
+    if (!skill?.agents.includes(value.agent)) throw new Error("Choose an agent supported by the selected skill.");
+    const confidence = value.confidence === "" ? undefined : Number(value.confidence);
+    if (confidence !== undefined && (!Number.isFinite(confidence) || confidence < 0 || confidence > 1)) throw new Error("Confidence must be between 0 and 1.");
+    await op("skills.feedback", { id: key(), skillId: value.skillId, version: skill.version, agent: value.agent, outcome: value.outcome, ...(confidence === undefined ? {} : { confidence }) });
+    await load("settings"); message("Skill feedback saved.");
+   });
+   const usage = el("section"); usage.setAttribute("aria-label", "Recent skill feedback"); usage.append(el("h3", "Recent skill feedback"));
+   if (!feedbackData.length) usage.append(el("p", "No skill feedback yet.", "muted"));
+   else { const list = el("ul"); for (const entry of feedbackData.slice(0, 20)) { const li = el("li"); li.textContent = entry.skillId + " · " + entry.agent + " · " + entry.outcome + " · " + new Date(entry.recordedAt).toLocaleString() + (entry.confidence === undefined ? "" : " · " + Math.round(entry.confidence * 100) + "% confidence"); list.append(li); } usage.append(list); }
+   skills.append(usage);
+   form(skills, "Draft a skill improvement", "Prepare improvement draft", (node) => {
+    choice(node, "skillId", "Skill", skillData.map((skill) => [skill.id, skill.id + " · " + skill.version]));
+    field(node, "evidence", "Evidence for the change", "textarea"); field(node, "expectedImprovement", "Expected improvement", "textarea");
+   }, async (value) => {
+    const skill = skillData.find((entry) => entry.id === value.skillId); if (!skill) throw new Error("Choose a listed skill.");
+    const proposal = await op("skills.optimizer-propose", { skillId: skill.id, version: skill.version, evidence: value.evidence, expectedImprovement: value.expectedImprovement });
+    const draft = card("Improvement draft prepared", "This proposal requires approval. It is a preview and does not change the pinned skill."); detail(draft, proposal, "Technical draft"); skills.prepend(draft); message("Improvement draft prepared; the pinned skill is unchanged.");
+   });
+   skills.append(el("p", "Drafts are returned for review but are not saved to an approval queue or installed by this screen.", "muted"));
+   admin.append(skills);
+  } catch (error) { admin.append(card("Agent skill guidance unavailable", error.message)); }
+  try {
+   const schemaData = await op("schema.activation.list", {}); if (!current()) return;
+   const schema = card("Schema upgrades", "Add a new path-to-type mapping, review its effect, approve it, and apply it to the active library. Additive updates preserve page bytes. Changes that need a page migration stay blocked until a migration workflow is available.");
+   const schemaStatus = el("p", "Active schema: " + schemaData.current.id + " · " + schemaData.current.version); schema.append(schemaStatus);
+   const plans = el("section"); plans.setAttribute("aria-label", "Schema upgrade plans"); plans.append(el("h3", "Schema change plans")); schema.append(plans);
+   const renderPlans = (items) => {
+    plans.replaceChildren(el("h3", "Schema change plans"));
+    if (!items.length) plans.append(el("p", "No schema changes have been previewed.", "muted"));
+    for (const item of items) {
+     const cardNode = card(item.plan.from.id + " · " + item.plan.from.version + " → " + item.plan.to.id + " · " + item.plan.to.version);
+     cardNode.prepend(badge(item.status));
+     cardNode.append(el("p", item.plan.requiresMigration ? "This change requires a page migration and cannot be applied from this screen." : "This change is compatible and preserves page bytes." , item.plan.requiresMigration ? "error" : "muted"));
+     detail(cardNode, item.details || [], "Mapping changes");
+     if (item.status === "planned" && !item.plan.requiresMigration) actions(cardNode, button("Approve schema update", async () => { await op("schema.activation.approve", { id: item.id }); await refreshPlans(); message("Schema update approved. Review it again before applying."); }));
+     if (item.status === "approved") actions(cardNode, button("Apply schema update…", async () => {
+      if (!await confirmChange("Apply this schema update?", "Manas will activate " + item.plan.to.id + " · " + item.plan.to.version + ". Existing page contents stay byte-for-byte unchanged. The update can be rolled back while it remains the latest library change.")) return;
+      await op("schema.activation.apply", { id: item.id }); await refreshPlans(); message("Schema update applied. The library contents are unchanged.");
+     }, true));
+     if (item.status === "applied") actions(cardNode, button("Roll back schema update…", async () => {
+      if (!await confirmChange("Roll back this schema update?", "Manas will restore the previous schema pack. Rollback is available only while this update is still the latest library change.")) return;
+      await op("schema.activation.rollback", { id: item.id }); await refreshPlans(); message("Previous schema pack restored.");
+     }));
+     plans.append(cardNode);
+    }
+   };
+   const refreshPlans = async () => { const latest = await op("schema.activation.list", {}); renderPlans(latest.plans); schemaStatus.textContent = "Active schema: " + latest.current.id + " · " + latest.current.version; };
+   renderPlans(schemaData.plans);
+   form(schema, "Preview an additive schema update", "Preview schema update", (node) => {
+    field(node, "version", "New schema version"); field(node, "pathPrefix", "New path prefix", "text", "projects/", true); field(node, "entityType", "Content type for this path", "text", "project", true);
+    node.append(el("p", "Add one new folder prefix at a time. Existing mappings cannot be changed or removed here because those changes require an explicit page migration.", "muted"));
+   }, async (value) => {
+    const prefix = value.pathPrefix.endsWith("/") ? value.pathPrefix : value.pathPrefix + "/";
+    if (schemaData.current.pathTypes[prefix]) throw new Error("That path prefix already exists. Add a new prefix instead.");
+    const targetPack = { id: schemaData.current.id, version: value.version, pathTypes: { ...schemaData.current.pathTypes, [prefix]: value.entityType } };
+    const preview = await op("schema.activation.preview", { targetPack });
+    await refreshPlans(); message(preview.plan.requiresMigration ? "Preview saved. This change needs a page migration and cannot be applied from this screen." : "Schema preview saved. Review the mapping, then approve and apply it.");
+   });
+   admin.append(schema);
+  } catch (error) { admin.append(card("Schema upgrades unavailable", error.message)); }
+  parent.append(admin);
+ },
+ async proposals(parent, current) {
+  actions(parent, button("Scan for proposals", async () => { await op("maintenance.scan", {}); message("Maintenance scan queued. Managed writes: see Overview."); }));
+  const data = await op("maintenance.proposals", { limit: 100 }); if (!current()) return;
+  if (!data.items.length) empty(parent, "No maintenance proposals yet.");
+  for (const item of data.items) {
+   const node = card(item.kind); node.prepend(badge(item.status + " · " + item.freshness)); evidence(node, item.evidence); if (item.details) detail(node, item.details, "Proposed change"); detail(node, item.sources, "Supporting revisions");
+   if (item.status === "pending") actions(node, ...(item.kind === "relationship" && item.freshness === "current" ? [button("Accept relationship", async () => { await op("maintenance.accept", { id: item.id, expectedRevision: item.revision, idempotencyKey: key() }); await load(); }, true)] : []), button("Dismiss", async () => { await op("maintenance.dismiss", { id: item.id, expectedRevision: item.revision }); await load(); })); parent.append(node);
+  }
+  const reviews = await op("entities.reviews", { limit: 100 }); if (!current()) return;
+  for (const item of reviews.reviews || []) { const node = card("Entity identity review"); node.prepend(badge(item.status)); detail(node, item, "Inspect proposed identity and candidates"); if (item.status === "pending") actions(node, button("Compare merge candidates", async () => {
+    const candidates = [];
+    for (const candidate of (item.candidates || []).slice(0, 10)) {
+     const found = await op("entities.resolve", { query: candidate.id });
+     const entity = found.entities.find((entry) => entry.id === candidate.id && entry.revision === candidate.revision);
+     if (entity) candidates.push(entity);
+    }
+    if (!candidates.length) { message("No current candidate remains. Refresh the proposal.", true); return; }
+    const comparison = card("Compare identity");
+    comparison.append(el("p", "Proposed: " + item.proposed.name + " · " + item.proposed.entityType));
+    for (const candidate of candidates) { const entry = card(candidate.name, candidate.entityType + " · aliases: " + (candidate.aliases.join(", ") || "none")); detail(entry, candidate.evidence, "Supporting citations"); comparison.append(entry); }
+    form(comparison, "Merge identity", "Merge into selected entity", (form) => choice(form, "targetId", "Existing entity to retain", candidates.map((entry) => [entry.id, entry.name + " · " + entry.entityType])), async (value, writeKey) => {
+     await op("entities.review.resolve", { id: item.id, expectedRevision: item.revision, idempotencyKey: writeKey, decision: "merge", targetId: value.targetId }); await load();
+    }); node.append(comparison);
+   }), button("Keep separate", async () => { await op("entities.review.resolve", { id: item.id, expectedRevision: item.revision, idempotencyKey: key(), decision: "separate" }); await load(); }), button("Reject proposal", async () => { await op("entities.review.resolve", { id: item.id, expectedRevision: item.revision, idempotencyKey: key(), decision: "reject" }); await load(); })); parent.append(node); }
+ },
+});

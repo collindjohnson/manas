@@ -8,6 +8,7 @@ import { discoverCodex } from "../src/adapters/codex";
 import { discoverPi } from "../src/adapters/pi";
 import { discoverGrok } from "../src/adapters/grok";
 import { discoverCursor } from "../src/adapters/cursor";
+import { discoverLocalCodingChats } from "../src/brain/local-chat-management";
 import { parseChatgptExport, parseClaudeExport } from "../src/imports/exports";
 import { readZip } from "../src/imports/zip";
 
@@ -67,6 +68,21 @@ describe("local adapters", () => {
     expect(result.failures).toHaveLength(0);
     expect(result.warnings).toHaveLength(1);
     expect(result.conversations[0]?.messages.map((message) => message.text)).toEqual(["Hi", "Hello"]);
+  });
+
+  test("previews local coding sessions without returning transcript text or source paths", async () => {
+    const codexRoot = await fixtureDir();
+    await mkdir(join(codexRoot, "sessions"), { recursive: true });
+    await writeFile(join(codexRoot, "sessions", "one.jsonl"), [
+      JSON.stringify({ type: "session_meta", payload: { id: "codex-preview", cwd: "/tmp/local-preview" } }),
+      JSON.stringify({ type: "ai-title", aiTitle: "Saved preview title" }),
+      JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "Private prompt text" } }),
+    ].join("\n") + "\n");
+    const result = await discoverLocalCodingChats({ codex: codexRoot }, "codex");
+    expect(result.providers.find((item) => item.provider === "codex")).toMatchObject({ count: 1, scanned: 1, samples: [{ id: "codex-preview", title: "Saved preview title"}] });
+    expect(JSON.stringify(result)).not.toContain("sourcePath");
+    expect(JSON.stringify(result)).not.toContain(codexRoot);
+    expect(JSON.stringify(result)).not.toContain("Private prompt text\n");
   });
 
   test("parses Pi short conversations and excludes thinking/tool blocks", async () => {

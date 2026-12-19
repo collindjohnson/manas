@@ -117,6 +117,7 @@ function deleteDocument(
 export async function indexArchive(
 	config: Config,
 	rebuild = false,
+	verifiedScan?: () => Promise<import("../archive").ArchiveScan>,
 ): Promise<IndexResult> {
 	const brain = config.brain;
 	if (!brain) throw new Error("brain configuration is unavailable");
@@ -136,7 +137,7 @@ export async function indexArchive(
 						brain.zeroEntropyCollection,
 					).lastInsertRowid,
 			);
-			const scan = await scanArchive(config.archiveRoot);
+			const scan = verifiedScan ? await verifiedScan() : await scanArchive(config.archiveRoot);
 			// A partial or ambiguous scan must never reconcile deletions against the
 			// authoritative local index. scanArchive reports malformed frontmatter,
 			// duplicate IDs, and duplicate source mappings as warnings.

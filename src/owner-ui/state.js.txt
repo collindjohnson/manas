@@ -1,0 +1,8 @@
+"use strict";
+const $ = (id) => document.getElementById(id);
+let csrf = sessionStorage.getItem("manas-owner-csrf") || "", screen = "overview", generation = 0, activityTimer;
+const labels = (value) => value.split(",").map((item) => item.trim()).filter(Boolean);
+const key = () => crypto.randomUUID();
+const setupStorageKey = "manas-owner-setup-progress";
+function setupProgress() { try { return JSON.parse(localStorage.getItem(setupStorageKey) || "{}"); } catch { return {}; } }
+function markSetupProgress(step) { const progress = setupProgress(); progress[step] = true; try { localStorage.setItem(setupStorageKey, JSON.stringify(progress)); } catch {} }

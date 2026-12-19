@@ -91,7 +91,7 @@ export function claudeTranscriptHandler(options: { store: BrainStore; repository
      }
     }
     cursor = newline + 1; records++;
-    await updateJobProgress(options.store, job.id, options.workerId, { byteOffset: offset + cursor, frozenLimit: input.limit }, job.tenantId);
+    await updateJobProgress(options.store, job.id, options.workerId, { byteOffset: offset + cursor, frozenLimit: input.limit }, job.tenantId, job.attempts);
     if (cursor >= PAGE_BYTES) break;
    }
    offset += cursor;

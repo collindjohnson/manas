@@ -45,6 +45,30 @@ function xmlText(xml: string): string {
 }
 
 function officeBody(path: string, entries: Array<{ name: string; data: Uint8Array }>): string {
+	const decode = (entry: { data: Uint8Array }) => new TextDecoder().decode(entry.data);
+	const numberedParts = (pattern: RegExp) => entries.filter(entry => pattern.test(entry.name))
+		.sort((a,b) => a.name.localeCompare(b.name, "en", {numeric:true}));
+	if (extname(path).toLowerCase() === ".xlsx") {
+		const shared = entries.find(entry => entry.name === "xl/sharedStrings.xml");
+		const values = shared ? [...decode(shared).matchAll(/<si\b[^>]*>([\s\S]*?)<\/si>/g)].map(m => xmlText(m[1])) : [];
+		const sheets = numberedParts(/^xl\/worksheets\/sheet\d+\.xml$/).map(entry => {
+			const cells = [...decode(entry).matchAll(/<c\b([^>]*?)(?<!\/)>([\s\S]*?)<\/c>/g)].map(match => {
+				const address = match[1].match(/\br="([A-Z]+\d+)"/)?.[1];
+				const raw = match[2].match(/<v>([^<]*)<\/v>/)?.[1];
+				const value = /\bt="s"/.test(match[1]) && raw !== undefined ? values[Number(raw)] : xmlText(match[2]);
+				return value ? [address,value].filter(Boolean).join(" ") : "";
+			}).filter(Boolean);
+			return cells.length ? "## " + basename(entry.name, ".xml") + "\n" + cells.join("\n") : "";
+		}).filter(Boolean);
+		if (sheets.length) return heading(path, sheets.join("\n\n"));
+	}
+	if (extname(path).toLowerCase() === ".pptx") {
+		const slides = numberedParts(/^ppt\/slides\/slide\d+\.xml$/).map(entry => {
+			const text = xmlText(decode(entry));
+			return text ? "## " + basename(entry.name, ".xml") + "\n" + text : "";
+		}).filter(Boolean);
+		if (slides.length) return heading(path, slides.join("\n\n"));
+	}
 	const wanted = entries.filter((entry) => {
 		const name = entry.name.toLowerCase();
 		return name === "word/document.xml" || name === "xl/sharedstrings.xml" || name.startsWith("xl/worksheets/") || name.startsWith("ppt/slides/");

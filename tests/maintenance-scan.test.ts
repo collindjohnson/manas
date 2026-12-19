@@ -249,6 +249,10 @@ test("structured user-turn boundaries exclude assistant role spoofing and preser
   const ingested = await ingestConversation(f, owner, { conversation: input });
   const original = await f.repository.readPage(await f.repository.snapshot(), ingested.documentId);
   await f.repository.putPage(original.path, original.content + "\nFACT: A note outside the transcript.\n", original.revision, original.source);
+  // Conversation ingestion queues projection before maintenance. Drain that
+  // real prerequisite with a minimal projection worker before using the
+  // fixture's maintenance-only worker.
+  expect(await runOneJob(f.store, "projection-worker", { projection: async () => { await indexBrainRepository(f.store, f.repository); } })).toMatchObject({ type: "projection", status: "complete" });
   await f.queue(); await f.run();
   expect(counter.calls).toBe(2);
   const items = (await maintenanceProposals(f.repository, owner)).items;

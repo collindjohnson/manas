@@ -1,8 +1,11 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { GoogleApiError } from "./google-api";
 
-export type GoogleService = "gmail" | "calendar" | "contacts";
-const serviceScopes: Record<GoogleService, string> = {
+export type GoogleService = "gmail" | "calendar" | "contacts" | "drive" | "ga4" | "gsc";
+export const serviceScopes: Record<GoogleService, string> = {
+ drive: "https://www.googleapis.com/auth/drive.readonly",
+ ga4: "https://www.googleapis.com/auth/analytics.readonly",
+ gsc: "https://www.googleapis.com/auth/webmasters.readonly",
  gmail: "https://www.googleapis.com/auth/gmail.readonly",
  calendar: "https://www.googleapis.com/auth/calendar.readonly",
  contacts: "https://www.googleapis.com/auth/contacts.readonly",
@@ -33,7 +36,7 @@ async function request(fetcher: Fetcher, url: string, init: RequestInit) {
   return body as Record<string, unknown>;
  } catch (error) { await reader?.cancel().catch(() => {}); if (error instanceof GoogleApiError) throw error; fail("invalid_oauth_response"); }
 }
-async function identity(fetcher: Fetcher, accessToken: string) {
+export async function googleIdentity(fetcher: Fetcher, accessToken: string) {
  const profile = await request(fetcher, "https://openidconnect.googleapis.com/v1/userinfo", { method: "GET", headers: { Authorization: "Bearer " + accessToken, Accept: "application/json" } });
  if (!safe(profile.sub, 255) || !safe(profile.email, 254) || !/^[^\s@]+@[^\s@]+$/.test(profile.email) || profile.email_verified !== true) fail("unverified_account");
  return { subject: profile.sub, email: profile.email, accountId: sha("google:" + profile.sub) };
@@ -72,7 +75,7 @@ export function beginGoogleAuthorization(input: { client: GoogleDesktopClient; s
   const code = callback.searchParams.getAll("code");
   if (code.length !== 1 || !safe(code[0])) fail("invalid_oauth_code");
   const body = await request(fetcher, "https://oauth2.googleapis.com/token", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" }, body: new URLSearchParams({ client_id: config.clientId, client_secret: config.clientSecret, code: code[0]!, code_verifier: verifier, grant_type: "authorization_code", redirect_uri: redirectUri }).toString() });
-  const credentials = token(body, requiredScopes), account = await identity(fetcher, credentials.accessToken);
+  const credentials = token(body, requiredScopes), account = await googleIdentity(fetcher, credentials.accessToken);
   if (account.email.toLowerCase() !== selectedEmail) fail("selected_account_mismatch");
   return { version: 1, ...account, ...config, ...credentials };
  } };
@@ -88,7 +91,7 @@ export function validateGoogleCredential(value: GoogleCredential): GoogleCredent
 export async function refreshGoogleCredential(previous: GoogleCredential, fetcher: Fetcher = fetch): Promise<GoogleCredential> {
  validateGoogleCredential(previous);
  const body = await request(fetcher, "https://oauth2.googleapis.com/token", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" }, body: new URLSearchParams({ client_id: previous.clientId, client_secret: previous.clientSecret, refresh_token: previous.refreshToken, grant_type: "refresh_token" }).toString() });
- const credentials = token(body, previous.scopes, previous), account = await identity(fetcher, credentials.accessToken);
+ const credentials = token(body, previous.scopes, previous), account = await googleIdentity(fetcher, credentials.accessToken);
  if (account.accountId !== previous.accountId || account.email.toLowerCase() !== previous.email.toLowerCase()) fail("selected_account_mismatch");
  return { ...previous, ...credentials };
 }

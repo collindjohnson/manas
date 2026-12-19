@@ -30,6 +30,9 @@ export interface Conversation {
 	repository?: string;
 	repositoryUrl?: string;
 	repoKey?: string;
+	webSourceUrl?: string;
+	sourceSurface?: string;
+	connectionId?: string;
 	messages: TranscriptMessage[];
 	redactions: number;
 	fingerprint: string;
@@ -170,5 +173,6 @@ export interface SearchResult {
 	semanticScore?: number;
 	degraded?: boolean;
 	degradedReason?: string;
+	metadata?: { source?: string; contentType?: string; project?: string; topicTags?: string[]; sourceUrl?: string; recordingAvailable?: boolean; recordingLinks?: string[] };
 	explain?: SearchExplanation;
 }

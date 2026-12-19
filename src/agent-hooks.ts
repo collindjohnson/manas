@@ -44,7 +44,7 @@ export async function manageAgentHooks(options: AgentHookOptions, action: "previ
   const installed = events.every((event) => (groups[event] ?? []).some((value) => same(value, previous ?? group)));
   const observations = await readHookObservations(options.stateRoot, id);
   const verification = installed ? await readAgentVerification(options) : undefined;
-  const status = { verification, observations, hookInvocationObserved: observations.length > 0, path: target, hooksInstalled: installed, hookTrust: verification ? "observed-at-verification" : options.agent === "codex" ? "requires-review" : "unknown", integrationObserved: Boolean(verification), captureEnabled, captureEnabledAt, grantedVisibility: visibility, command };
+  const status = { verification, observations, hookInvocationObserved: observations.length > 0, path: target, hooksInstalled: installed, ownershipConflict: action === "preview" && installed && !receipt, hookTrust: verification ? "observed-at-verification" : options.agent === "codex" ? "requires-review" : "unknown", integrationObserved: Boolean(verification), captureEnabled, captureEnabledAt, grantedVisibility: visibility, command };
   if (action === "preview" || action === "status") return status;
   if (action === "uninstall" && !receipt) return { ...status, removed: false };
   const nextReceipt = { version: 1, verificationEpoch: randomUUID(), agent: options.agent, home: resolve(options.home), captureEnabled, captureEnabledAt, captureEpoch, visibility, events, group, original: receipt?.original ?? before ?? null };

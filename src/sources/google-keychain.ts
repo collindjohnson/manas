@@ -90,11 +90,17 @@ export class MacGoogleCredentialStore {
  async remove(accountId: string): Promise<void> {
   this.key(accountId);
   return this.serial(async () => {
-   const manifest = await this.manifest(accountId);
-   // Revoke the pointer first. Interrupted cleanup cannot expose a partial credential.
+   // A retry after the pointer was removed is a successful disconnect.
+   let manifest: Manifest;
+   try { manifest = await this.manifest(accountId, true); }
+   catch (error) { if (error instanceof GoogleApiError && error.code === "credential_not_found") return; throw error; }
+   // Keep the pointer until all chunks are gone, so an interrupted retry can finish cleanup.
+   for (let index = 0; index < manifest.count; index++) {
+    const removed = await this.run("delete-generic-password -s " + service + " -a " + accountId + "." + manifest.generation + "." + index + "\n");
+    if (removed.code !== 0 && removed.code !== 44) invalid();
+   }
    const removed = await this.run("delete-generic-password -s " + service + " -a " + accountId + "\n");
-   if (removed.code !== 0) invalid();
-   for (let index = 0; index < manifest.count; index++) await this.run("delete-generic-password -s " + service + " -a " + accountId + "." + manifest.generation + "." + index + "\n").catch(() => {});
+   if (removed.code !== 0 && removed.code !== 44) invalid();
   }).catch(() => invalid());
  }
 }

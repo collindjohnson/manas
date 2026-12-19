@@ -204,7 +204,6 @@ export function catalogExecutionHandler(dependencies: Dependencies & { workerId:
     await transaction.query("SELECT id FROM brain_jobs WHERE id=$1 AND tenant_id='local' FOR UPDATE", [job.id]);
     const active = await transaction.query<{ id: string }>("UPDATE brain_catalog_executions SET status=$4,last_error=$5,retryable=$6,updated_at=now() WHERE id=$1 AND tenant_id='local' AND brain_id=$2 AND worker_id=$3 AND status='running' AND lease_expires_at>now() RETURNING id", [initial.id, initial.brain_id, token, retryable ? "pending" : "failed", code, retryable]);
     if (active.length && activeOrdinal !== undefined) await transaction.query("UPDATE brain_catalog_execution_steps SET status='failed',error_code=$4 WHERE execution_id=$1 AND ordinal=$2 AND tenant_id='local' AND brain_id=$3 AND status<>'complete'", [initial.id, activeOrdinal, initial.brain_id, code]);
-    if (!retryable && active.length) await transaction.query("UPDATE brain_jobs SET attempts=max_attempts WHERE id=$1 AND tenant_id='local' AND worker_id=$2 AND status='running'", [job.id, dependencies.workerId]);
    });
    throw cause;
   } finally {

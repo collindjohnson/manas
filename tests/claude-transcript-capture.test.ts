@@ -89,7 +89,7 @@ test("Claude transcript boundary and capture grant are checked before deferred r
  await configure(true);
  await expect(engine.operations.execute(owner, "jobs.run-one", {})).rejects.toThrow("grant");
  expect(calls()).toBe(0);
- expect((await listJobs(engine.store!))[0]).toMatchObject({ status: "pending" });
+ expect((await listJobs(engine.store!))[0]).toMatchObject({ status: "failed", deadLettered: true });
  expect(await engine.repository.head()).toBe(initialHead);
 }));
 test("Claude transcript pages checkpoint only after persistence and resume from a saved byte boundary", async () => fixture(async ({ engine, id, path, calls }) => {

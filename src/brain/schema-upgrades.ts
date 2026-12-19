@@ -20,6 +20,8 @@ export class SchemaUpgradeCoordinator {
 	}
 
 	approve(id: string, expectedHead?: string): SchemaUpgradeExecutionPlan { const plan = this.require(id); if (plan.status !== "planned") throw new Error("schema upgrade plan is not pending"); plan.status = "approved"; plan.expectedHead = expectedHead; return { ...plan, pageHashes: [...plan.pageHashes] }; }
+	restore(plan: SchemaUpgradeExecutionPlan): void { if (!plan.id.trim() || !plan.from.id.trim() || !plan.to.id.trim() || !["planned", "approved", "applied", "rolled_back"].includes(plan.status) || !Array.isArray(plan.pageHashes)) throw new Error("invalid persisted schema upgrade plan"); this.plans.set(plan.id, { ...plan, pageHashes: [...plan.pageHashes] }); }
+	updateApprovedHead(id: string, expectedHead: string): SchemaUpgradeExecutionPlan { const plan = this.require(id); if (plan.status !== "approved" || !expectedHead.trim()) throw new Error("schema upgrade plan is not approved"); plan.expectedHead = expectedHead; return { ...plan, pageHashes: [...plan.pageHashes] }; }
 
 	async apply(id: string, input: { to: SchemaPack; pages: SchemaPage[]; migrate?: (page: SchemaPage, target: SchemaPack) => Promise<SchemaPage> }): Promise<{ plan: SchemaUpgradeExecutionPlan; commit: string; rollback: { pack: { id: string; version: string }; expectedHead: string } }> {
 		const plan = this.require(id); if (plan.status !== "approved") throw new Error("schema upgrade requires explicit approval"); const target = assertSchemaPack(input.to); if (plan.requiresMigration && !input.migrate) throw new Error("schema upgrade requires an approved migration callback");

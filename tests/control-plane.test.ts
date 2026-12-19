@@ -19,9 +19,27 @@ describe("durable hosted control plane", () => {
 			await control.registerSource(admin, { id: "source-a", brainId: "brain-a", version: "1", kind: "filesystem", compatibility: { min: "1" } });
 			expect(await control.listSources(admin)).toMatchObject([{ id: "source-a", brainId: "brain-a", enabled: true }]);
 			await control.setSourceEnabled(admin, "source-a", false);
-			await control.registerOAuthClient(admin, { id: "client-a", name: "CLI", redirectUris: ["http://127.0.0.1/callback"], scopes: ["read", "write"] });
+			await control.registerSource(admin, { id: "source-a", brainId: "brain-a", version: "2", kind: "custom", compatibility: { max: "2" } });
+			expect(await control.listSources(admin)).toMatchObject([{ id: "source-a", brainId: "brain-a", version: "2", kind: "custom", enabled: false, compatibility: { max: "2" } }]);
+			await control.createTenant(admin, { id: "tenant-b", name: "B", ownerUserId: "owner" });
+			await store.query("INSERT INTO brain_registry (id, tenant_id, name) VALUES ('foreign-brain', 'tenant-b', 'Foreign')");
+			await expect(control.registerSource(admin, { id: "foreign-source", brainId: "foreign-brain", version: "1", kind: "custom" })).rejects.toThrow("target brain is unavailable");
+			await control.registerOAuthClient(admin, { id: "client-a", name: "CLI", redirectUris: ["http://127.0.0.1/callback"], scopes: ["read", "write"], publicClient: false, clientSecret: "one-time-confidential-secret" });
+			const directory = await control.directory(admin);
+			expect(directory).toMatchObject({ tenant: { id: "tenant-a", name: "A" }, users: [{ id: "owner" }], brains: [{ id: "brain-a", name: "A brain" }], brainMemberships: [{ userId: "owner", brainId: "brain-a", role: "owner", visibilityLabels: ["private"] }], groups: [{ id: "team-a", name: "Team A" }], oauthClients: [{ id: "client-a", publicClient: false, scopes: ["read", "write"], revokedAt: null }] });
+			expect(JSON.stringify(directory)).not.toContain("one-time-confidential-secret");
+			expect(await control.listTenants(admin)).toContainEqual({ id: "tenant-a", name: "A" });
 			const session = await control.createWebSession(admin, "owner");
 			expect(await control.validateWebSession(admin, session.id, session.csrfToken, true)).toMatchObject({ userId: "owner", tenantId: "tenant-a" });
+			const safeSessions = await control.listActiveWebSessions(admin);
+			expect(safeSessions).toContainEqual(expect.objectContaining({ userId: "owner", createdAt: expect.any(String), lastSeenAt: "2026-01-01T00:00:00.000Z" }));
+			expect(JSON.stringify(safeSessions)).not.toContain(session.id);
+			expect(JSON.stringify(safeSessions)).not.toContain(session.csrfToken);
+			expect(await control.listActiveWebSessions({ ...admin, tenantId: "tenant-b" })).toEqual([]);
+			await expect(control.revokeWebSessionRecord({ ...admin, tenantId: "tenant-b" }, safeSessions[0]!.id)).rejects.toThrow("session is unavailable");
+			await control.revokeWebSessionRecord(admin, safeSessions[0]!.id);
+			expect(await control.listActiveWebSessions(admin)).toEqual([]);
+			await expect(control.validateWebSession(admin, session.id, session.csrfToken)).rejects.toThrow("expired session");
 			await expect(control.validateWebSession({ ...admin, tenantId: "tenant-b" }, session.id, session.csrfToken)).rejects.toThrow("expired session");
 			expect(await control.consumeQuota({ ...admin, scope: "write", principal: "owner" }, { operation: "search", units: 2, limit: 3, windowMs: 60_000 })).toMatchObject({ used: 2, remaining: 1 });
 			await expect(control.consumeQuota(admin, { operation: "search", units: 2, limit: 3, windowMs: 60_000 })).rejects.toThrow("quota");
@@ -33,6 +51,16 @@ describe("durable hosted control plane", () => {
 			expect(page.nextCursor).toBeString();
 			expect((await control.listAuditPage(admin, 100, page.nextCursor)).events.some((event) => event.id !== page.events[0]!.id)).toBe(true);
 			expect((await control.listAudit(admin)).length).toBeGreaterThanOrEqual(5);
+			await control.createUser(admin, { id: "member-b" });
+			await control.grantMembership(admin, { userId: "member-b", role: "member" });
+			await control.grantMembership(admin, { userId: "member-b", brainId: "brain-a", role: "member" });
+			await control.addGroupMember(admin, { groupId: "team-a", userId: "member-b" });
+			await control.revokeMembership(admin, { userId: "member-b", brainId: "brain-a" });
+			await control.revokeMembership(admin, { userId: "member-b" });
+			await control.removeGroupMember(admin, { groupId: "team-a", userId: "member-b" });
+			expect(await control.directory(admin)).toMatchObject({ tenantMemberships: [{ userId: "owner", role: "owner" }], brainMemberships: [{ userId: "owner", brainId: "brain-a", role: "owner" }], groupMembers: [{ groupId: "team-a", userId: "owner" }] });
+			await expect(control.revokeMembership(admin, { userId: "owner" })).rejects.toThrow("last tenant owner");
+			await expect(control.revokeMembership(admin, { userId: "owner", brainId: "brain-a" })).rejects.toThrow("last brain owner");
 		} finally { await store.close(); }
 	});
 

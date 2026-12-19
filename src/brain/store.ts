@@ -1,4 +1,5 @@
 import { acquireStoreOwnership } from "./ownership";
+import { recoverTemporaryRelations } from "./temporary-relations";
 import { PGlite, type Extension, type PGliteOptions } from "@electric-sql/pglite";
 import pgliteDataPath from "@manas-pglite-assets/pglite.data" with { type: "file" };
 import pgliteWasmPath from "@manas-pglite-assets/pglite.wasm" with { type: "file" };
@@ -71,7 +72,7 @@ export class SerializedBrainStore implements BrainStore {
 	}
 }
 
-export const BRAIN_STORE_SCHEMA_VERSION = 31;
+export const BRAIN_STORE_SCHEMA_VERSION = 37;
 
 
 export const BRAIN_STORE_SCHEMA = `
@@ -807,6 +808,82 @@ CREATE TABLE IF NOT EXISTS brain_catalog_execution_steps (
  CREATE INDEX IF NOT EXISTS brain_owner_sessions_scope ON brain_owner_sessions(tenant_id,brain_id,absolute_expires_at);`,
  async (store) => { await store.query("SELECT origin,csrf_hash FROM brain_owner_sessions LIMIT 1"); }),
 
+ sqlMigration(32, "web-chat-connectors", `CREATE TABLE IF NOT EXISTS brain_chat_connections (
+ id text NOT NULL,tenant_id text NOT NULL,brain_id text NOT NULL,provider text NOT NULL CHECK(provider IN ('chatgpt','claude','grok','cursor')),
+ profile_path text NOT NULL,account_label text,workspace_id text,workspace_label text,health text NOT NULL DEFAULT 'awaiting_sign_in',operation_id text,
+ backfill_cursor jsonb,backfill_total integer,last_success_at timestamptz,created_at timestamptz NOT NULL DEFAULT now(),updated_at timestamptz NOT NULL DEFAULT now(),
+ PRIMARY KEY(tenant_id,brain_id,provider),UNIQUE(tenant_id,brain_id,id)
+ );
+ CREATE TABLE IF NOT EXISTS brain_chat_sync_runs (
+ id text PRIMARY KEY,tenant_id text NOT NULL,brain_id text NOT NULL,connection_id text NOT NULL,mode text NOT NULL,status text NOT NULL,
+ cursor jsonb,listed integer NOT NULL DEFAULT 0,imported integer NOT NULL DEFAULT 0,skipped integer NOT NULL DEFAULT 0,
+ started_at timestamptz NOT NULL DEFAULT now(),completed_at timestamptz,last_error text
+ );
+ CREATE INDEX IF NOT EXISTS brain_chat_sync_runs_connection ON brain_chat_sync_runs(tenant_id,brain_id,connection_id,started_at);
+ CREATE TABLE IF NOT EXISTS brain_chat_revisions (
+ tenant_id text NOT NULL,brain_id text NOT NULL,connection_id text NOT NULL,source_id text NOT NULL,provider_revision text,content_hash text NOT NULL,
+ document_id text,updated_at timestamptz NOT NULL DEFAULT now(),PRIMARY KEY(tenant_id,brain_id,connection_id,source_id)
+ );
+ CREATE TABLE IF NOT EXISTS brain_chat_failures (
+ id text PRIMARY KEY,tenant_id text NOT NULL,brain_id text NOT NULL,connection_id text NOT NULL,source_id text NOT NULL,
+ error_code text NOT NULL,retryable boolean NOT NULL,attempts integer NOT NULL DEFAULT 1,next_attempt_at timestamptz,resolved_at timestamptz,
+ metadata jsonb NOT NULL DEFAULT '{}'::jsonb,created_at timestamptz NOT NULL DEFAULT now(),updated_at timestamptz NOT NULL DEFAULT now()
+ );
+ CREATE INDEX IF NOT EXISTS brain_chat_failures_pending ON brain_chat_failures(tenant_id,brain_id,connection_id,next_attempt_at) WHERE resolved_at IS NULL;
+ CREATE TABLE IF NOT EXISTS brain_chat_schedules (
+ tenant_id text NOT NULL,brain_id text NOT NULL,connection_id text NOT NULL,enabled boolean NOT NULL DEFAULT false,next_run_at timestamptz,
+ successful_runs integer NOT NULL DEFAULT 0,updated_at timestamptz NOT NULL DEFAULT now(),PRIMARY KEY(tenant_id,brain_id,connection_id)
+ );`, async (store) => {
+  await store.query("SELECT health,backfill_cursor,workspace_id FROM brain_chat_connections LIMIT 1");
+  await store.query("SELECT mode,cursor FROM brain_chat_sync_runs LIMIT 1");
+  await store.query("SELECT content_hash FROM brain_chat_revisions LIMIT 1");
+  await store.query("SELECT error_code,resolved_at FROM brain_chat_failures LIMIT 1");
+  await store.query("SELECT enabled,next_run_at FROM brain_chat_schedules LIMIT 1");
+ }),
+
+ sqlMigration(33, "document-processing-state", `CREATE TABLE IF NOT EXISTS brain_document_processing (
+ tenant_id text NOT NULL,brain_id text NOT NULL,document_id text NOT NULL,content_hash text NOT NULL,model_identity text NOT NULL,
+ kind text NOT NULL CHECK(kind IN ('embedding','labeling')),status text NOT NULL CHECK(status IN ('pending','processing','complete','failed')),
+ last_error text,started_at timestamptz,completed_at timestamptz,updated_at timestamptz NOT NULL DEFAULT now(),
+ PRIMARY KEY(tenant_id,brain_id,document_id,content_hash,model_identity,kind)
+ );
+ CREATE INDEX IF NOT EXISTS brain_document_processing_current ON brain_document_processing(tenant_id,brain_id,document_id,kind,updated_at DESC);
+ `, async (store) => { await store.query("SELECT status,kind,content_hash,model_identity FROM brain_document_processing LIMIT 1"); }),
+
+ sqlMigration(34, "topic-label-cache", `CREATE TABLE IF NOT EXISTS brain_topic_label_cache (
+ tenant_id text NOT NULL,brain_id text NOT NULL,content_hash text NOT NULL,model_identity text NOT NULL,
+ tags jsonb NOT NULL CHECK(jsonb_typeof(tags)='array'),created_at timestamptz NOT NULL DEFAULT now(),
+ PRIMARY KEY(tenant_id,brain_id,content_hash,model_identity)
+ );`, async (store) => { await store.query("SELECT tags FROM brain_topic_label_cache LIMIT 1"); }),
+
+ sqlMigration(35, "local-control-plane-tenant", "INSERT INTO brain_tenants (id,name) VALUES ('local','Local') ON CONFLICT (id) DO NOTHING;", async (store) => { await store.query("SELECT id,name FROM brain_tenants WHERE id='local'"); }),
+
+ sqlMigration(36, "business-label-cache", `ALTER TABLE brain_topic_label_cache ADD COLUMN IF NOT EXISTS business_labels jsonb CHECK (business_labels IS NULL OR jsonb_typeof(business_labels)='array');`, async (store) => { await store.query("SELECT business_labels FROM brain_topic_label_cache LIMIT 1"); }),
+
+ sqlMigration(37, "daily-integrations", `CREATE TABLE IF NOT EXISTS brain_integration_connections (
+  id text PRIMARY KEY, brain_id text NOT NULL, provider text NOT NULL, account_id text NOT NULL,
+  alias text NOT NULL, account_name text NOT NULL, connected boolean NOT NULL DEFAULT true,
+  resources jsonb NOT NULL DEFAULT '[]'::jsonb,discovered_at timestamptz,attempted_at timestamptz,
+  discovery_failed boolean NOT NULL DEFAULT false,credential_expiry date,
+  UNIQUE(brain_id,provider,account_id), UNIQUE(brain_id,provider,alias)
+ );
+ CREATE TABLE IF NOT EXISTS brain_integration_sources (
+  id text PRIMARY KEY, connection_id text NOT NULL REFERENCES brain_integration_connections(id),
+  brain_id text NOT NULL, provider text NOT NULL, alias text NOT NULL, client text NOT NULL,
+  resource_id text NOT NULL, resource jsonb NOT NULL, revision text NOT NULL,
+  pending_batch jsonb, checkpoint jsonb, last_success_at timestamptz, last_error text, coverage jsonb,
+  projection_job_id text, daily_requested boolean NOT NULL DEFAULT false,
+  UNIQUE(brain_id,provider,alias), UNIQUE(connection_id,resource_id)
+ );
+ CREATE TABLE IF NOT EXISTS brain_integration_members (
+  source_id text NOT NULL REFERENCES brain_integration_sources(id), document_key text NOT NULL,
+  external_id text NOT NULL, scan_id text NOT NULL, PRIMARY KEY(source_id,external_id)
+ );
+ CREATE INDEX IF NOT EXISTS brain_integration_members_document ON brain_integration_members(document_key);`, async (store) => {
+  await store.query("SELECT account_id FROM brain_integration_connections LIMIT 1");
+  await store.query("SELECT checkpoint FROM brain_integration_sources LIMIT 1");
+  await store.query("SELECT scan_id FROM brain_integration_members LIMIT 1");
+ }),
 ];
 
 type QueryableDatabase = Pick<PGlite, "query" | "exec"> & { close?: () => Promise<void> };
@@ -833,16 +910,29 @@ class PGliteBrainStore implements BrainStore {
 	}
 }
 
-export async function openPgliteBrainStore(dataDirectory?: string): Promise<BrainStore> {
+export async function openPgliteBrainStore(dataDirectory?: string, startup?: { cleanTemporaryRelations?: boolean }): Promise<BrainStore> {
 	const release = dataDirectory ? await acquireStoreOwnership(dataDirectory) : undefined;
 	let database: PGlite | undefined;
 	try {
 		const options = await pgliteOptions();
-		database = dataDirectory ? new PGlite(dataDirectory, options) : new PGlite(options);
-		await database.waitReady;
-		await database.exec("CREATE EXTENSION IF NOT EXISTS vector");
-		const store = new SerializedBrainStore(new PGliteBrainStore(database));
-		await runDatabaseMigrations(store, BRAIN_STORE_MIGRATIONS);
+		const connect = async (): Promise<BrainStore> => {
+			database = dataDirectory ? new PGlite(dataDirectory, options) : new PGlite(options);
+			try {
+				await database.waitReady;
+				await database.exec("CREATE EXTENSION IF NOT EXISTS vector");
+				const connected = new SerializedBrainStore(new PGliteBrainStore(database));
+				await runDatabaseMigrations(connected, BRAIN_STORE_MIGRATIONS);
+				return connected;
+			} catch (error) {
+				await database.close();
+				database = undefined;
+				throw error;
+			}
+		};
+		let store = await connect();
+		if (dataDirectory && startup?.cleanTemporaryRelations) {
+			store = await recoverTemporaryRelations(dataDirectory, store, connect);
+		}
 		const close = store.close.bind(store);
 		let closing: Promise<void> | undefined;
 		store.close = () => closing ??= close().finally(() => release?.());

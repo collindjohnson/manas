@@ -47,6 +47,37 @@ export async function listReminders(repository: BrainRepository, store: BrainSto
  }
  return { items, next: loops.next };
 }
+export async function listOwnerReminders(repository: BrainRepository, store: BrainStore, context: OperationContext, limit = 100) {
+ owner(context);
+ if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new ReminderError("invalid_reminder_limit", "Reminder list limit must be between 1 and 100.");
+ const snapshot = await scopedSnapshot(repository, context);
+ const rows = await store.query<{ id: string; target_id: string; result: unknown; created_at: string; job_status: string | null }>("SELECT r.id,r.target_id,r.result,r.created_at,j.status AS job_status FROM brain_admin_action_receipts r LEFT JOIN brain_jobs j ON j.id=(r.result->>'jobId') AND j.tenant_id=r.tenant_id WHERE r.tenant_id='local' AND r.action=$1 AND r.result->>'brainId'=$2 ORDER BY r.created_at DESC LIMIT $3", [ACTION, snapshot.brainId, limit]);
+ const items = [];
+ for (const row of rows) {
+  const delivery = parse(row.result);
+  let title = "Commitment needs review";
+  try { title = (await getOpenLoop(repository, context, delivery.loopId)).title; } catch {}
+  items.push({ id: row.id, loopId: row.target_id, title, dueAt: delivery.dueAt, phase: delivery.phase, ...(delivery.reason ? { reason: delivery.reason } : {}), jobId: delivery.jobId ?? null, jobStatus: row.job_status, createdAt: new Date(row.created_at).toISOString(), canCancel: delivery.phase === "queued" && ["pending", "running"].includes(row.job_status ?? "") });
+ }
+ return { items, supported: process.platform === "darwin", ...(process.platform === "darwin" ? {} : { limitation: "Local notification delivery requires macOS." }) };
+}
+export async function cancelReminder(repository: BrainRepository, store: BrainStore, context: OperationContext, id: string) {
+ owner(context);
+ if (!id.trim() || id.length > 256) throw new ReminderError("invalid_reminder_id", "Reminder ID is invalid.");
+ const snapshot = await scopedSnapshot(repository, context);
+ return store.transaction(async (transaction) => {
+  const row = (await transaction.query<{ target_id: string; result: unknown }>("SELECT target_id,result FROM brain_admin_action_receipts WHERE id=$1 AND tenant_id='local' AND action=$2 FOR UPDATE", [id, ACTION]))[0];
+  if (!row) throw new ReminderError("reminder_unavailable", "Reminder is unavailable.");
+  const delivery = parse(row.result);
+  if (delivery.brainId !== snapshot.brainId || row.target_id !== delivery.loopId) throw new ReminderError("reminder_unavailable", "Reminder is unavailable.");
+  if (delivery.phase !== "queued" || !delivery.jobId) return { id, cancelled: false, phase: delivery.phase, ...(delivery.reason ? { reason: delivery.reason } : {}) };
+  const cancelled = await transaction.query<{ id: string }>("UPDATE brain_jobs SET status='cancelled',worker_id=NULL,lease_expires_at=NULL,updated_at=now() WHERE id=$1 AND tenant_id='local' AND type='reminder-delivery' AND status IN ('pending','running') RETURNING id", [delivery.jobId]);
+  if (!cancelled.length) return { id, cancelled: false, phase: delivery.phase, ...(delivery.reason ? { reason: delivery.reason } : {}) };
+  delivery.phase = "suppressed"; delivery.reason = "owner_cancelled";
+  await transaction.query("UPDATE brain_admin_action_receipts SET status='complete',result=$3::jsonb,completed_at=now() WHERE id=$1 AND tenant_id='local' AND action=$2", [id, ACTION, JSON.stringify(delivery)]);
+  return { id, cancelled: true, phase: delivery.phase, reason: delivery.reason };
+ });
+}
 export async function sendLocalReminder() {
  if (process.platform !== "darwin") throw new ReminderError("macos_notification_required", "Local reminders require macOS.");
  // Static text keeps source content out of Notification Center and shell interpolation.
@@ -85,12 +116,13 @@ export function reminderDeliveryHandler(dependencies: { repository: BrainReposit
   // Atomic phase reservation prevents concurrent deliveries even if two clients race.
   const reserved = await dependencies.store.query("UPDATE brain_admin_action_receipts SET result=jsonb_set(result,'{phase}','\"dispatching\"'::jsonb) WHERE id=$1 AND tenant_id=$2 AND result->>'phase'='queued' RETURNING id", [payload.deliveryId, job.tenantId]);
   if (!reserved.length) return;
+  await updateJobProgress(dependencies.store, job.id, dependencies.workerId, { deliveryId: payload.deliveryId, phase: "dispatching" }, job.tenantId, job.attempts);
   try {
    await check();
    await (dependencies.notify ?? sendLocalReminder)();
    await save("delivered");
   } catch { await save("uncertain", "notification_outcome_unknown"); }
   await check();
-  await updateJobProgress(dependencies.store, job.id, dependencies.workerId, { deliveryId: payload.deliveryId, phase: delivery.phase }, job.tenantId);
+  await updateJobProgress(dependencies.store, job.id, dependencies.workerId, { deliveryId: payload.deliveryId, phase: delivery.phase }, job.tenantId, job.attempts);
  };
 }

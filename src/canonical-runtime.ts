@@ -36,6 +36,13 @@ export async function loadCanonicalSelection(config: Config): Promise<CanonicalS
 	} catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
 }
 function shadowPath(config: Config, id: string) { return join(config.stateRoot, "archive-migrations", id, "shadow.json"); }
+export async function readMigrationShadow(config: Config, id: string): Promise<MigrationShadowReport | undefined> {
+ try {
+  const report = JSON.parse(await readFile(shadowPath(config, id), "utf8")) as MigrationShadowReport;
+  if (report.version !== 1 || report.migrationId !== id || !/^[a-f0-9]{40,64}$/u.test(report.commit) || !Array.isArray(report.queries) || typeof report.equal !== "boolean") throw new Error("invalid migration shadow report");
+  return report;
+ } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
+}
 export async function shadowArchiveMigration(config: Config, id: string, queries: string[]): Promise<MigrationShadowReport> {
 	if (!queries.length || queries.length > 100 || queries.some((query) => !query.trim() || query.length > 2_000)) throw new Error("shadow comparison requires 1 to 100 bounded queries");
 	const receipt = await readArchiveMigration(config.stateRoot, id);

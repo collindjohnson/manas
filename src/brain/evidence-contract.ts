@@ -5,7 +5,10 @@ import type { Citation } from "./pglite-indexer";
 import { memoryIsActive } from "./memory";
 
 const NON_PRIMARY_SOURCES = new Set(["manas-pinned-question", "manas-entity", "manas-relationship", "manas-entity-review", "manas-generated-answer", "manas-maintenance-proposal", "manas-open-loop", "manas-meeting-preparation"]);
-export function isPrimaryEvidence(page: { source?: { type: string } }) { return !NON_PRIMARY_SOURCES.has(page.source?.type ?? ""); }
+export function isPrimaryEvidence(page: { path?: string; source?: { type: string } }) {
+ const path=page.path?.replaceAll("\\","/").toLowerCase();
+ return path!=="brain index.md" && !path?.split("/").includes(".obsidian") && !NON_PRIMARY_SOURCES.has(page.source?.type ?? "");
+}
 export class EvidenceError extends Error {
  readonly code = "evidence_unavailable"; readonly retryable = false;
  readonly suggestedFix = "Retrieve current authorized evidence and supply its exact citation.";

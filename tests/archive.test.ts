@@ -60,3 +60,25 @@ describe("archive transactions", () => {
     await expect(stat(join(root, "chatgpt"))).rejects.toThrow();
   });
 });
+
+test("archive reuse rejects outside edits, additions and removals",async()=>{
+ const {archiveScanCurrent,scanArchive}=await import("../src/archive");
+ const {mkdtemp,writeFile,rm}=await import("node:fs/promises");
+ const {tmpdir}=await import("node:os");
+ const {join}=await import("node:path");
+ const root=await mkdtemp(join(tmpdir(),"archive-reuse-"));
+ try {
+  const path=join(root,"a.md");
+  await writeFile(path,"---\nmanas_id: a\n---\nA\n");
+  const first=await scanArchive(root,true);
+  expect(await archiveScanCurrent(root,first)).toBe(true);
+  await writeFile(path,"---\nmanas_id: a\n---\nB\n");
+  expect(await archiveScanCurrent(root,first)).toBe(false);
+  const second=await scanArchive(root,true);
+  await writeFile(join(root,"extra.md"),"malformed");
+  expect(await archiveScanCurrent(root,second)).toBe(false);
+  const third=await scanArchive(root,true);
+  await rm(path);
+  expect(await archiveScanCurrent(root,third)).toBe(false);
+ } finally {await rm(root,{recursive:true,force:true});}
+});

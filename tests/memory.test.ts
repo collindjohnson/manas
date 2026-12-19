@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -82,7 +82,15 @@ test("catalog persists memory operations and makes corrected evidence immediatel
  const store = await openPgliteBrainStore();
  try {
   const registry = createFullOperationRegistry({ repository, store });
+  const unrelated = await remember(repository, owner, { ...input, text: "The fern needs water.", idempotencyKey: "unrelated" });
+  await indexBrainRepository(store, repository);
+  const readPage = spyOn(repository, "readPage");
   const first = await registry.execute(owner, "memory.remember", input) as { id: string; revision: string };
+  expect(readPage.mock.calls.some(([, id]) => id === unrelated.id)).toBe(false);
+  readPage.mockClear();
+  expect(await registry.execute(owner, "memory.remember", input)).toMatchObject({ id: first.id, revision: first.revision, replayed: true });
+  expect(readPage).not.toHaveBeenCalled();
+  readPage.mockRestore();
   expect(await registry.execute(owner, "retrieval.search", { query: "Telescope" })).toMatchObject({ results: [{ verifiedText: input.text }] });
   const corrected = await registry.execute(owner, "memory.correct", { id: first.id, expectedRevision: first.revision, idempotencyKey: "correction", text: "Telescope owner is Bob.", provenance: { sourceType: "user" } }) as { revision: string };
   expect(await registry.execute(owner, "retrieval.search", { query: "Telescope" })).toMatchObject({ results: [{ verifiedText: "Telescope owner is Bob." }] });

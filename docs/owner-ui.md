@@ -21,6 +21,9 @@ requires an already running canonical service.
 The interface provides:
 
 - Canonical brain and projection status, local inference configuration and endpoint checks.
+- **Home → Storage** measures the active database, Git library, matching `backup-*` directories alongside the library, migration history, local archive databases and chat connectors. Expand **Inside the active database** to see embeddings, indexes, temporary files and transaction logs. The figures describe allocated blocks in tracked locations. Shared blocks can count more than once. External archives, model downloads and other backup locations are excluded.
+- **Temporary file cleanup** shows when startup last removed abandoned files, the file count and the allocated space reclaimed. Shared blocks can reduce the actual gain in free disk space. See [temporary database files](runbooks/operator.md#temporary-database-files).
+- **Refresh storage** takes a fresh measurement without starting cleanup. The cleanup summary shows when the last log cleanup finished, how many log bytes it released and the most recent check since service startup. Up to 12 cleanup results survive restarts, including passes that reclaimed zero bytes. Database vacuum is reported separately because it may only make space reusable internally. See [automatic log cleanup](runbooks/operator.md#automatic-transaction-log-cleanup).
 - Searchable memories, owner capture, corrections, withdrawal, and explicit owner history.
 - Pinned questions, answer freshness, and queued refresh.
 - Cited commitments created from retrieved primary evidence, completion status, and

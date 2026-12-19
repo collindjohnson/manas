@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { installService, previewServiceInstallation, previewServiceRemoval, renderServiceLaunchAgent, serviceInstallationStatus, uninstallService, type LaunchctlRunner } from "../src/service-installation";
+import { installService, previewServiceInstallation, previewServiceRemoval, renderServiceLaunchAgent, serviceInstallationStatus, uninstallService, pauseServiceForMaintenance, resumeServiceAfterMaintenance, type LaunchctlRunner } from "../src/service-installation";
 
 const roots: string[] = [];
 afterEach(async () => { await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true }))); });
@@ -43,6 +43,22 @@ describe("canonical macOS service installation", () => {
     expect(await serviceInstallationStatus(config, runner)).toMatchObject({ loaded: true, owned: true });
     expect(await uninstallService(config, runner)).toMatchObject({ removed: true, preserved: false });
     expect(await previewServiceInstallation(config, target)).toMatchObject({ installed: false, conflict: false });
+  });
+  test("maintenance unloads and restores only the same unchanged owned service", async () => {
+    const { config, target, runner, calls } = await fixture();
+    await installService(config, target, runner);
+    const state = await pauseServiceForMaintenance(config, runner);
+    expect(state).toMatchObject({ version: 1, wasLoaded: true });
+    expect(await serviceInstallationStatus(config, runner)).toMatchObject({ owned: true, loaded: false });
+    expect(await resumeServiceAfterMaintenance(config, state, runner)).toMatchObject({ resumed: true, alreadyRunning: false });
+    expect(await serviceInstallationStatus(config, runner)).toMatchObject({ owned: true, loaded: true });
+    expect(calls.filter((call) => call[0] === "bootout")).toHaveLength(1);
+    expect(calls.filter((call) => call[0] === "bootstrap")).toHaveLength(2);
+  });
+  test("maintenance refuses an unowned loaded service and does not unload it", async () => {
+    const { config } = await fixture();
+    const runner: LaunchctlRunner = async (args) => ({ exitCode: args[0] === "print" ? 0 : 0, stdout: "", stderr: "" });
+    await expect(pauseServiceForMaintenance(config, runner)).rejects.toThrow("unowned or edited");
   });
   test("preserves edited and unrelated plists without unloading them", async () => {
     const { config, target, runner, calls } = await fixture();

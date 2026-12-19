@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { BrainStore } from "./store";
 import type { BrainRepository } from "./repository";
 import type { OperationContext } from "./operation-registry";
-import { enqueueJob, type BrainJob } from "./jobs";
+import { enqueueJob, recordSourceCheckpoint, type BrainJob } from "./jobs";
 import { syncGooglePage } from "./google-sync";
 import { googleBoundaryHash, googleSourceId, validateGoogleBoundary, type GoogleBoundary } from "../sources/google-pages";
 import { createGoogleAccountClient, type GoogleCredentialAccess } from "../sources/google-account-client";
@@ -13,7 +13,8 @@ import { GoogleApiError } from "../sources/google-api";
 export const runtimeGoogleCredentials = new MacGoogleCredentialStore();
 const parse = <T>(value: unknown): T => typeof value === "string" ? JSON.parse(value) : value as T;
 type Dependencies = { store: BrainStore; repository: BrainRepository; credentials?: GoogleCredentialAccess };
-type Source = { id: string; revision: string; boundary: unknown; enabled: boolean };
+type DisconnectDependencies = { store: BrainStore; repository: BrainRepository; credentials?: GoogleCredentialAccess & { remove?: (accountId: string) => Promise<void> } };
+type Source = { id: string; revision: string; boundary: unknown; enabled: boolean; last_error?: string | null };
 async function owner(dependencies: Dependencies, context: OperationContext) {
  const brainId = (await dependencies.repository.getIdentity()).brainId;
  if (context.scope !== "admin" || context.tenantId && context.tenantId !== "local" || context.brainId && context.brainId !== brainId) throw new GoogleApiError("owner_access_required", 403, false);
@@ -30,6 +31,41 @@ export async function addGoogleSource(dependencies: Dependencies, context: Opera
  const existing = (await dependencies.store.query<Source>("SELECT id,revision,boundary,enabled FROM brain_google_sources WHERE tenant_id='local' AND brain_id=$1 AND id=$2", [brainId, id]))[0]!;
  return { id, revision: existing.revision, brainId, enabled: existing.enabled };
 }
+export async function disconnectGoogleAccount(dependencies: DisconnectDependencies, context: OperationContext, input: { accountId: string; idempotencyKey: string }) {
+ const brainId = await owner(dependencies, context), accountId = input.accountId, idempotencyKey = input.idempotencyKey;
+ if (!/^[a-f0-9]{64}$/.test(accountId) || typeof idempotencyKey !== "string" || !idempotencyKey.trim() || idempotencyKey.length > 128) throw new GoogleApiError("invalid_google_disconnect", 0, false);
+ const credentials = dependencies.credentials ?? runtimeGoogleCredentials;
+ if (!("remove" in credentials) || typeof credentials.remove !== "function") throw new GoogleApiError("credential_storage_unavailable", 0, false);
+ const principal = context.principal ?? "local-owner", digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+ const key = "google-account-disconnect:" + digest([brainId, principal, idempotencyKey]);
+ const requestHash = digest([brainId, accountId]);
+ const staged = await dependencies.store.transaction(async (transaction) => {
+  const receipt = (await transaction.query<{ action: string; target_id: string; principal: string; status: string; result: unknown }>("SELECT action,target_id,principal,status,result FROM brain_admin_action_receipts WHERE tenant_id='local' AND idempotency_key=$1 FOR UPDATE", [key]))[0];
+  if (receipt) {
+   const saved = parse<{ requestHash: string; sourcesDisabled: number; result?: { disconnected: boolean; sourcesDisabled: number; credentialsRemoved: boolean; importedContentRetained: boolean } }>(receipt.result);
+   if (receipt.action !== "google.account.disconnect" || receipt.target_id !== accountId || receipt.principal !== principal || saved.requestHash !== requestHash) throw new GoogleApiError("idempotency_conflict", 409, false);
+   if (receipt.status === "complete" && saved.result) return { complete: saved.result };
+  }
+  const rows = await transaction.query<Source & { last_error: string | null }>("SELECT id,revision,boundary,enabled,last_error FROM brain_google_sources WHERE tenant_id='local' AND brain_id=$1 FOR UPDATE", [brainId]);
+  const selected = rows.filter((row) => validateGoogleBoundary(parse<GoogleBoundary>(row.boundary)).accountId === accountId);
+  if (context.allowedAccessLabels && selected.some((row) => validateGoogleBoundary(parse<GoogleBoundary>(row.boundary)).visibility.some((label) => !context.allowedAccessLabels!.includes(label)))) throw new GoogleApiError("source_visibility_denied", 403, false);
+  for (const source of selected) {
+   await transaction.query("UPDATE brain_google_sources SET enabled=false,revision=$3,worker_id=NULL,lease_expires_at=NULL,last_error='account_disconnected' WHERE tenant_id='local' AND brain_id=$1 AND id=$2", [brainId, source.id, source.last_error === "account_disconnected" ? source.revision : randomUUID()]);
+   await transaction.query("UPDATE brain_jobs SET status='cancelled',worker_id=NULL,lease_expires_at=NULL,updated_at=now() WHERE tenant_id='local' AND type='google-source-sync' AND payload->>'brainId'=$1 AND payload->>'sourceId'=$2 AND status IN ('pending','running')", [brainId, source.id]);
+   await transaction.query("UPDATE brain_job_schedules SET enabled=false,updated_at=now() WHERE tenant_id='local' AND type='google-source-sync' AND payload->>'brainId'=$1 AND payload->>'sourceId'=$2", [brainId, source.id]);
+  }
+  if (!receipt) {
+   const inserted = await transaction.query("INSERT INTO brain_admin_action_receipts (id,tenant_id,action,target_id,principal,idempotency_key,status,result) VALUES ($1,'local','google.account.disconnect',$2,$3,$4,'running',$5::jsonb) ON CONFLICT (tenant_id,idempotency_key) DO NOTHING RETURNING id", [randomUUID(), accountId, principal, key, JSON.stringify({ requestHash, sourcesDisabled: selected.length })]);
+   if (!inserted.length) throw new GoogleApiError("idempotency_conflict", 409, false);
+  }
+  return { complete: null as null, sourcesDisabled: selected.length };
+ });
+ if (staged.complete) return { ...staged.complete, replayed: true };
+ await credentials.remove(accountId);
+ const result = { disconnected: true, sourcesDisabled: staged.sourcesDisabled, credentialsRemoved: true, importedContentRetained: true };
+ await dependencies.store.query("UPDATE brain_admin_action_receipts SET status='complete',result=$2::jsonb,completed_at=now() WHERE tenant_id='local' AND idempotency_key=$1 AND status='running'", [key, JSON.stringify({ requestHash, sourcesDisabled: staged.sourcesDisabled, result })]);
+ return { ...result, replayed: false };
+}
 export async function setGoogleSourceEnabled(dependencies: Dependencies, context: OperationContext, input: { id: string; expectedRevision: string; enabled: boolean; idempotencyKey: string }) {
  const brainId = await owner(dependencies, context);
  if (typeof input.enabled !== "boolean" || typeof input.idempotencyKey !== "string" || !input.idempotencyKey.trim() || input.idempotencyKey.length > 128 || typeof input.id !== "string" || typeof input.expectedRevision !== "string") throw new GoogleApiError("invalid_source_mutation", 0, false);
@@ -39,7 +75,7 @@ export async function setGoogleSourceEnabled(dependencies: Dependencies, context
  const requestHash = digest([brainId, input.id, input.expectedRevision, input.enabled]);
  const action = input.enabled ? "google.source.enable" : "google.source.disable";
  return dependencies.store.transaction(async (transaction) => {
-  const source = (await transaction.query<Source>("SELECT id,revision,boundary,enabled FROM brain_google_sources WHERE tenant_id='local' AND brain_id=$1 AND id=$2 FOR UPDATE", [brainId, input.id]))[0];
+  const source = (await transaction.query<Source>("SELECT id,revision,boundary,enabled,last_error FROM brain_google_sources WHERE tenant_id='local' AND brain_id=$1 AND id=$2 FOR UPDATE", [brainId, input.id]))[0];
   if (!source) throw new GoogleApiError("source_unavailable_or_changed", 409, false);
   const boundary = validateGoogleBoundary(parse<GoogleBoundary>(source.boundary));
   if (context.allowedAccessLabels && boundary.visibility.some((label) => !context.allowedAccessLabels!.includes(label))) throw new GoogleApiError("source_visibility_denied", 403, false);
@@ -50,6 +86,7 @@ export async function setGoogleSourceEnabled(dependencies: Dependencies, context
    return { id: saved.id, revision: saved.revision, enabled: saved.enabled, brainId, replayed: true };
   }
   if (source.revision !== input.expectedRevision) throw new GoogleApiError("source_unavailable_or_changed", 409, false);
+  if (input.enabled && source.last_error === "account_disconnected") throw new GoogleApiError("google_account_reconnect_required", 409, false);
   const revision = source.enabled === input.enabled ? source.revision : randomUUID();
   if (source.enabled !== input.enabled) await transaction.query("UPDATE brain_google_sources SET enabled=$3,revision=$4,worker_id=NULL,lease_expires_at=NULL WHERE tenant_id='local' AND brain_id=$1 AND id=$2", [brainId, source.id, input.enabled, revision]);
   if (!input.enabled) {
@@ -98,7 +135,7 @@ export async function googleSourceStatus(dependencies: Dependencies, context: Op
   const owned = schedules.find((schedule) => parse<{ sourceId?: string }>(schedule.payload)?.sourceId === sourceId);
   return owned ? { id: owned.id, enabled: owned.enabled, revision: parse<{ revision: string }>(owned.payload).revision, intervalSeconds: owned.interval_seconds, nextRunAt: new Date(owned.next_run_at).toISOString() } : null;
  };
- return { sources: rows.filter((row) => !context.allowedAccessLabels || parse<GoogleBoundary>(row.boundary).visibility.every((label) => context.allowedAccessLabels!.includes(label))).map((row) => ({ id: row.id, revision: row.revision, boundary: parse<GoogleBoundary>(row.boundary), enabled: row.enabled, running: row.running, phase: row.cursor ? parse<{ phase: string }>(row.cursor).phase : "not_started", hasMorePages: Boolean(row.cursor && parse<{ pageToken?: string }>(row.cursor).pageToken), checkpoints: Number(row.checkpoint_sequence), lastSuccessAt: row.last_success_at, lastError: row.last_error, schedule: scheduleFor(row.id) })) };
+ return { sources: rows.filter((row) => !context.allowedAccessLabels || parse<GoogleBoundary>(row.boundary).visibility.every((label) => context.allowedAccessLabels!.includes(label))).map((row) => ({ id: row.id, revision: row.revision, boundary: parse<GoogleBoundary>(row.boundary), enabled: row.enabled, running: row.running, phase: row.cursor ? parse<{ phase: string }>(row.cursor).phase : "not_started", hasMorePages: Boolean(row.cursor && parse<{ pageToken?: string }>(row.cursor).pageToken), checkpoints: Number(row.checkpoint_sequence), lastSuccessAt: row.last_success_at, lastError: row.last_error, accountConnected: row.last_error !== "account_disconnected", schedule: scheduleFor(row.id) })) };
 }
 export async function enqueueGoogleSync(dependencies: Dependencies, context: OperationContext, input: { id: string; expectedRevision: string; idempotencyKey: string; maximumPages?: number }) {
  const brainId = await owner(dependencies, context);
@@ -117,9 +154,9 @@ export async function enqueueGoogleSync(dependencies: Dependencies, context: Ope
 }
 export function googleSyncHandler(dependencies: Dependencies & { workerId: string; fetcher?: (url: string, init: RequestInit) => Promise<Response> }) {
  return async (job: BrainJob) => {
-  const payload = job.payload as { brainId: string; sourceId: string; revision: string; pageNumber: number; maximumPages: number };
+  const payload = job.payload as { brainId: string; sourceId: string; revision: string; pageNumber: number; maximumPages: number; activityRunId?: string };
   const brainId = (await dependencies.repository.getIdentity()).brainId;
-  if (!payload || Object.keys(payload).some((key) => !["brainId", "sourceId", "revision", "pageNumber", "maximumPages"].includes(key)) || job.tenantId !== "local" || payload.brainId !== brainId || typeof payload.sourceId !== "string" || typeof payload.revision !== "string" || !Number.isInteger(payload.pageNumber) || !Number.isInteger(payload.maximumPages) || payload.pageNumber < 1 || payload.maximumPages > 1000 || payload.pageNumber > payload.maximumPages) throw new GoogleApiError("invalid_google_job", 0, false);
+  if (!payload || Object.keys(payload).some((key) => !["brainId", "sourceId", "revision", "pageNumber", "maximumPages", "activityRunId"].includes(key)) || job.tenantId !== "local" || payload.brainId !== brainId || payload.activityRunId !== undefined && typeof payload.activityRunId !== "string" || typeof payload.sourceId !== "string" || typeof payload.revision !== "string" || !Number.isInteger(payload.pageNumber) || !Number.isInteger(payload.maximumPages) || payload.pageNumber < 1 || payload.maximumPages > 1000 || payload.pageNumber > payload.maximumPages) throw new GoogleApiError("invalid_google_job", 0, false);
   const sources = await dependencies.store.query<Source>("SELECT id,revision,boundary,enabled FROM brain_google_sources WHERE tenant_id='local' AND brain_id=$1 AND id=$2", [brainId, payload.sourceId]);
   const source = sources[0];
   if (!source?.enabled || source.revision !== payload.revision) throw new GoogleApiError("source_unavailable_or_changed", 409, false);
@@ -139,8 +176,7 @@ export function googleSyncHandler(dependencies: Dependencies & { workerId: strin
     onCheckpoint: async (transaction, receipt) => {
      const budgetExhausted = !receipt.complete && payload.pageNumber >= payload.maximumPages;
      const progress = { googleCheckpointCommitted: true, sourceId: source.id, batchId: receipt.batchId, applied: receipt.applied, complete: receipt.complete, budgetExhausted, pageNumber: payload.pageNumber };
-     const updated = await transaction.query("UPDATE brain_jobs SET progress=$4::jsonb WHERE id=$1 AND tenant_id='local' AND worker_id=$2 AND attempts=$3 AND status='running' AND lease_expires_at>now() RETURNING id", [job.id, dependencies.workerId, job.attempts, JSON.stringify(progress)]);
-     if (!updated.length) throw new GoogleApiError("google_job_access_lost", 403, false);
+     if (!await recordSourceCheckpoint(transaction,job,dependencies.workerId,progress)) throw new GoogleApiError("google_job_access_lost", 403, false);
      if (!receipt.complete && !budgetExhausted) await enqueueJob(transaction, { type: "google-source-sync", tenantId: "local", maxAttempts: 8, idempotencyKey: "google-continue:" + receipt.batchId, payload: { ...payload, pageNumber: payload.pageNumber + 1 } });
     },
    });

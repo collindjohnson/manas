@@ -100,7 +100,7 @@ export class DeviceInstallation {
   if (value.version !== 1 || value.brainId !== this.brainId || !["installing", "active", "disabled"].includes(value.phase) || value.socket !== this.paths.socket || typeof value.hostname !== "string" || !/^[a-z0-9.-]+\.ts\.net$/.test(value.hostname)) throw new DeviceAccessError("invalid_device_receipt", "Device access ownership receipt does not match this installation.");
   return { ...value, ...normalized };
  }
- private async save(receipt: DeviceReceipt) {
+ async save(receipt: DeviceReceipt) {
   await privateDirectory(this.paths.root);
   const path = this.paths.receipt + "." + randomUUID() + ".tmp";
   const file = await open(path, "wx", 0o600);
@@ -134,7 +134,8 @@ export class DeviceInstallation {
    await this.save(preview.receipt);
    await startGateway(preview.receipt);
    if (stable(parse(await this.runner(["serve", "status", "--json"]))) !== stable(preview.configuration)) throw new DeviceAccessError("device_configuration_conflict", "Tailscale configuration changed before installation. Existing listeners were preserved.");
-   await this.runner(preview.command);
+   // Reuse an unchanged route on restart. Sandboxed macOS rejects re-submitting legacy Unix routes.
+   if (!preview.owned) await this.runner(preview.command);
    const after = parse(await this.runner(["serve", "status", "--json"]));
    if (!owned(after, preview.receipt) || unrelated(preview.configuration, preview.receipt.httpsPort) !== unrelated(after, preview.receipt.httpsPort)) throw new DeviceAccessError("device_configuration_conflict", "Tailscale configuration changed unexpectedly. The gateway must remain disabled; inspect the listener before retrying.");
    const receipt = { ...preview.receipt, phase: "active" as const };

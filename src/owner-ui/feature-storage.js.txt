@@ -1,0 +1,111 @@
+Object.assign(render, {
+ storage(parent, current) {
+  const container = el("article", undefined, "card storage");
+  container.setAttribute("aria-labelledby", "storage-heading");
+  const head = el("div", undefined, "storage-head");
+  const title = el("h2", "Storage"); title.id = "storage-heading";
+  const updated = el("span", undefined, "muted");
+  updated.setAttribute("role", "status");
+  const body = el("div");
+  const refresh = button("Refresh storage", read);
+  head.append(title, updated, refresh); container.append(head, body); parent.append(container);
+  function bytes(value) {
+   if (!Number.isFinite(value)) return "Unavailable";
+   const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+   let i = 0;
+   while (value >= 1024 && i < units.length - 1) { i++; value /= 1024; }
+   return value.toLocaleString(undefined, { maximumFractionDigits: i >= 3 ? 2 : 1 }) + " " + units[i];
+  }
+  function when(value) {
+   return new Date(value).toLocaleString(undefined, {month:"short", day:"numeric", year:"numeric", hour:"numeric", minute:"2-digit"});
+  }
+  function line(group, label, value, color) {
+   const row = el("div", undefined, "storage-row");
+   const term = el("dt");
+   if (color) term.append(el("span", undefined, "storage-dot storage-" + color));
+   term.append(document.createTextNode(label));
+   row.append(term, el("dd", value)); group.append(row);
+  }
+  function split(data) {
+   const panel = el("section");
+   const total = el("p", bytes(data.totalBytes), "metric");
+   total.append(el("span", data.partial ? " measured · partial" : " tracked on disk", "storage-unit"));
+   panel.append(total);
+   const names = {database:"Active database",library:"Git library",backups:"Library backups",migrations:"Migration history",archive:"Legacy database & copies",connectors:"Chat connectors"};
+   const bar = el("div", undefined, "storage-bar"); bar.setAttribute("aria-hidden", "true");
+   const rows = el("dl", undefined, "storage-list");
+   for (const [key, size] of Object.entries(data.sizes).sort((a,b)=>b[1]-a[1])) {
+    if (!size) continue;
+    const part = el("span", undefined, "storage-" + key);
+    part.style.flexGrow = String(size / data.totalBytes);
+    bar.append(part);
+    line(rows, names[key], bytes(size), key);
+   }
+   if (data.totalBytes) panel.append(bar, rows);
+   if (data.partial) panel.append(el("p","Some locations could not be measured. The total includes only available sizes.","error"));
+   const details = el("details");
+   details.append(el("summary","Inside the active database"));
+   const breakdown = el("dl", undefined, "storage-list");
+   const labels = {vectors:"Embeddings & indexes",content:"Documents & chunks",projection:"Search & graph data",jobs:"Background work",other:"Other tables"};
+   const parts = { ...data.tables, temporary:data.temporaryBytes, wal:data.wal.bytes };
+   const remaining = data.sizes.database - Object.values(parts).reduce((n,v)=>n+(v||0),0);
+   if (remaining > 0 && data.temporaryBytes !== null) parts.files = remaining;
+   Object.assign(labels, {temporary:"Temporary database files",wal:"Transaction logs",files:"Other database files"});
+   for (const [key, size] of Object.entries(parts).sort((a,b)=>b[1]-a[1])) line(breakdown,labels[key],bytes(size));
+   details.append(breakdown, el("p","Table sizes include indexes. PostgreSQL estimates can differ from disk allocation.","muted"));
+   panel.append(details);
+   return panel;
+  }
+  function cleanup(data) {
+   const panel = el("section",undefined,"storage-cleanup");
+   const wal = data.wal, last = wal.history[0];
+   panel.append(el("h3","Transaction log cleanup"));
+   if (last) {
+    const metric = el("p", bytes(last.reclaimedBytes), "metric");
+    metric.append(el("span"," reclaimed", "storage-unit"));
+    panel.append(metric, el("p", (last.kind === "manual" ? "Manual cleanup" : "Automatic cleanup") + " · " + when(last.at), "muted"));
+   } else panel.append(el("p","No cleanup recorded yet.","muted"));
+   const facts = el("dl", undefined, "storage-list");
+   if (last) line(facts,"Log size change",bytes(last.beforeBytes)+" → "+bytes(last.afterBytes));
+   line(facts,"Current logs",bytes(wal.bytes));
+   line(facts,"Last check",wal.checkedAt ? when(wal.checkedAt) : "Pending since startup");
+   line(facts,"Last database vacuum",data.vacuumAt ? when(data.vacuumAt) : "No record yet");
+   panel.append(facts);
+   const note = wal.eligible === false ? "Cleanup deferred at the last check. " : "";
+   panel.append(el("p", note + "After two quiet hourly checks at or above " + bytes(wal.triggerBytes) + ", cleanup works toward " + bytes(wal.targetBytes) + ".", "muted storage-note"));
+   if (wal.history.length>1) {
+    const history=el("details");
+    history.append(el("summary","Recent cleanups"));
+    const runs=el("dl",undefined,"storage-list");
+    for (const run of wal.history) line(runs,when(run.at) + " · " + (run.kind === "manual" ? "Manual" : "Automatic"), bytes(run.reclaimedBytes)+" reclaimed");
+    history.append(runs); panel.append(history);
+   }
+   const temp = data.temporaryCleanup;
+   panel.append(el("h3","Temporary file cleanup"));
+   if (temp) {
+    const files = temp.removed.toLocaleString() + (temp.removed === 1 ? " file" : " files");
+    panel.append(el("p",bytes(temp.reclaimedBytes) + " removed from the database · " + files),
+     el("p","At service startup · " + when(temp.at),"muted"),
+     el("p","Backups and snapshots can still use the same disk blocks.","muted storage-note"));
+   } else panel.append(el("p","Checked at service startup. No files removed yet.","muted"));
+   return panel;
+  }
+  async function read() {
+   refresh.disabled = true;
+   updated.textContent = "Measuring…";
+   try {
+    const data = await api("storage");
+    if (!current()) return;
+    const layout = el("div", undefined, "storage-layout");
+    layout.append(split(data), cleanup(data));
+    const scope = el("details",undefined,"storage-scope");
+    scope.append(el("summary","What’s included?"),el("p","Allocated space for the active database, Git library, matching backup-* folders beside the library, migration history, local archive databases and chat connectors. External archives, other backup locations and model downloads are excluded. Shared disk blocks may be counted more than once.","muted"));
+    body.replaceChildren(layout,scope);
+    updated.textContent = "Measured " + when(data.measuredAt);
+   } catch {
+    if (current()) updated.textContent = body.childElementCount ? "Refresh failed. Showing the previous measurement." : "Storage unavailable. Try refreshing.";
+   } finally { refresh.disabled = false; }
+  }
+  void read();
+ },
+});

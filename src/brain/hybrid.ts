@@ -99,3 +99,23 @@ export function autocutHybridResults<T extends { score: number }>(results: T[], 
 	}
 	return bounded.slice(0, Math.max(minimum, cutoff)).filter((result) => Number.isFinite(result.score));
 }
+
+// Imported conversations append a UUID to the title. Ignore common stop words
+// only in the title, so a short keyword lookup must still cover the whole title.
+export function uniqueTitleMatch(query: string, matches: { path: string }[]): string | undefined {
+	const words = (s: string) => s.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+	const terms = words(query);
+	if (terms.length < 2 || terms.length > 12) return;
+	const key = terms.join(" ");
+	const paths = new Set(matches.map(item => item.path).filter(path => {
+		const title = words(path.split("/").pop()!.replace(/(?:--[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12})?\.md$/i, ""));
+		return title.join(" ") === key || title.filter(word => !["the", "a", "an", "with"].includes(word)).join(" ") === key;
+	}));
+	return paths.size === 1 ? [...paths][0] : undefined;
+}
+
+export function adaptiveRerankCount(results: HybridResult[], limit: number): number {
+	const first = results[0];
+	if (results.length < 2 || (first.lexicalRank === 1 && first.semanticRank === 1 && !/^(?:.*\/)?index\.md$/i.test(first.path))) return 0;
+	return Math.min(results.length, Math.max(5, Math.min(limit, 8)));
+}

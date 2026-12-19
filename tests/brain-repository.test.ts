@@ -177,3 +177,16 @@ describe("brain repository", () => {
 		expect((await brain.getPage(join("notes", "after.md")))?.id).toBe(page.id);
 	});
 });
+
+test("streams committed manifests above 64 MiB across UTF-8 boundaries", async()=>{
+ const brain=await fixture();
+ const manifest=join(brain.root,".brain","manifest.jsonl");
+ const label="ñ".repeat(32768);
+ const lines=Array.from({length:1025},(_,i)=>JSON.stringify({id:"id-"+i,path:"note-"+i+".md",contentHash:"fixture",revision:"1",accessLabels:[label]}));
+ await writeFile(manifest,lines.join("\n")+"\n");
+ await execFile("git",["-C",brain.root,"add",".brain/manifest.jsonl",".brain/settings.json",".brain/identity.json"]);
+ await execFile("git",["-C",brain.root,"commit","-qm","large fixture"]);
+ const {pages}=await brain.snapshot();
+ expect(pages.length).toBe(1025);
+ expect(pages[1024]?.accessLabels?.[0]===label).toBe(true);
+},30000);

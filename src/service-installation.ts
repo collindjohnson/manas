@@ -61,7 +61,7 @@ async function inspect(config: Config) {
 export async function previewServiceInstallation(config: Config, target: ServiceInstallation) {
   const state = await inspect(config);
   const plist = renderServiceLaunchAgent(config, target);
-  return { path: state.plist, installed: state.plistText !== undefined, owned: state.owned, installedSha256: state.plistText === undefined ? undefined : hash(state.plistText), conflict: state.plistText !== undefined && !state.owned, changed: state.plistText !== plist, plist };
+  return { path: state.plist, installed: state.plistText !== undefined, owned: state.owned, installedSha256: state.plistText === undefined ? undefined : hash(state.plistText), fingerprint: hash(plist), conflict: state.plistText !== undefined && !state.owned, changed: state.plistText !== plist, plist };
 }
 export async function serviceInstallationStatus(config: Config, runner: LaunchctlRunner = runLaunchctl) {
   const state = await inspect(config);
@@ -109,6 +109,38 @@ export async function installService(config: Config, target: ServiceInstallation
     return await serviceInstallationStatus(config, runner);
   } finally { release(); }
 }
+export interface ServiceMaintenanceState { version: 1; wasLoaded: boolean; plistPath: string; plistSha256?: string; }
+/** Temporarily unload only a launchd service whose exact installed file is still Manas-owned. */
+export async function pauseServiceForMaintenance(config: Config, runner: LaunchctlRunner = runLaunchctl): Promise<ServiceMaintenanceState> {
+  if (runner === runLaunchctl && process.platform !== "darwin") return { version: 1, wasLoaded: false, plistPath: paths(config).plist };
+  const release = await acquireStoreOwnership(paths(config).lock);
+  try {
+    const state = await inspect(config);
+    const loaded = await runner(["print", domain() + "/" + label]);
+    if (loaded.exitCode === 0 && !state.owned) throw new Error("an unowned or edited Manas service is loaded; maintenance was not started");
+    if (loaded.exitCode === 0) {
+      const stopped = await runner(["bootout", domain() + "/" + label]);
+      if (stopped.exitCode !== 0 && (await runner(["print", domain() + "/" + label])).exitCode === 0) throw new Error("could not unload the owned service for maintenance");
+      if ((await runner(["print", domain() + "/" + label])).exitCode === 0) throw new Error("the owned service restarted during maintenance handoff");
+    }
+    return { version: 1, wasLoaded: loaded.exitCode === 0, plistPath: state.plist, ...(state.owned ? { plistSha256: hash(state.plistText!) } : {}) };
+  } finally { release(); }
+}
+/** Restore only the same unchanged LaunchAgent that was active before maintenance. */
+export async function resumeServiceAfterMaintenance(config: Config, previous: ServiceMaintenanceState, runner: LaunchctlRunner = runLaunchctl) {
+  if (previous.version !== 1 || !previous.wasLoaded) return { resumed: false, reason: "service_was_not_loaded" as const };
+  if (runner === runLaunchctl && process.platform !== "darwin") throw new Error("service restart requires macOS");
+  const release = await acquireStoreOwnership(paths(config).lock);
+  try {
+    const state = await inspect(config);
+    if (!state.owned || state.plist !== previous.plistPath || hash(state.plistText!) !== previous.plistSha256) throw new Error("the service installation changed during maintenance; it was not restarted");
+    if ((await runner(["print", domain() + "/" + label])).exitCode === 0) return { resumed: true, alreadyRunning: true };
+    const result = await runner(["bootstrap", domain(), state.plist]);
+    if (result.exitCode !== 0 || (await runner(["print", domain() + "/" + label])).exitCode !== 0) throw new Error("could not restart the owned service after maintenance");
+    return { resumed: true, alreadyRunning: false };
+  } finally { release(); }
+}
+
 export async function previewServiceRemoval(config: Config) {
   const state = await inspect(config);
   return { path: state.plist, installed: state.plistText !== undefined, owned: state.owned, wouldRemove: state.owned, wouldPreserve: state.plistText !== undefined && !state.owned };

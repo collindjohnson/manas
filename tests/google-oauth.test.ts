@@ -38,7 +38,7 @@ test("Google desktop authorization binds PKCE, selected account, read-only scope
 });
 test("Google authorization rejects redirect tampering, unverified or different accounts, missing offline grants, and write scopes", async () => {
  expect(() => beginGoogleAuthorization({ ...input, redirectUri: "https://example.invalid/google/callback" })).toThrow("invalid_loopback_redirect");
- expect(() => beginGoogleAuthorization({ ...input, services: ["drive" as "gmail"] })).toThrow("invalid_service_selection");
+ expect(() => beginGoogleAuthorization({ ...input, services: ["unknown" as "gmail"] })).toThrow("invalid_service_selection");
  for (const kind of ["different", "unverified", "no-refresh", "write", "extra-read"]) {
   const flow = beginGoogleAuthorization(input, async (url) => {
    if (url.endsWith("/token")) return Response.json({ ...response(), ...(kind === "no-refresh" ? { refresh_token: undefined } : {}), ...(kind === "write" ? { scope: scope + " https://www.googleapis.com/auth/gmail.modify" } : {}), ...(kind === "extra-read" ? { scope: scope + " https://www.googleapis.com/auth/calendar.readonly" } : {}) });
@@ -62,4 +62,11 @@ test("Google refresh preserves an omitted refresh token and rejects changed iden
  await expect(refreshGoogleCredential(credential, async (url) => Response.json(url.endsWith("/token") ? response() : { sub: "another-subject", email: input.email, email_verified: true }))).rejects.toMatchObject({ code: "selected_account_mismatch" });
  try { await refreshGoogleCredential(credential, async () => new Response("private-server-response", { status: 400 })); throw new Error("missing failure"); }
  catch (error) { expect(String(error)).toContain("oauth_http_400"); expect(String(error)).not.toContain("private-server-response"); expect(String(error)).not.toContain("private-refresh"); }
+});
+
+test("daily Google providers request only the selected service grant", () => {
+ for (const [service,scopeName] of [["drive","drive"],["ga4","analytics"],["gsc","webmasters"]] as const) {
+  const flow=beginGoogleAuthorization({...input,services:[service]});
+  expect(new URL(flow.url).searchParams.get("scope")?.split(" ").sort()).toEqual(["email","https://www.googleapis.com/auth/"+scopeName+".readonly","openid"]);
+ }
 });

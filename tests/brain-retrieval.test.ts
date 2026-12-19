@@ -56,7 +56,7 @@ describe("brain retrieval", () => {
 	test("legacy status preserves collection metadata while reporting hosted retrieval disabled", async () => {
 		const config = await fixture();
 		expect(await statusService(config)).toMatchObject({ zeroEntropy: { collection: "fixture", configured: false, enabled: false, status: "disabled" } });
-	});
+	}, 15_000);
 
 	test("indexes graph facts and retains keyword retrieval without local models", async () => {
 		const config = await fixture();

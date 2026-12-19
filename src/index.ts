@@ -312,7 +312,7 @@ export type { ClaudeTranscriptInput } from "./brain/claude-transcript-capture";
 export { manageAgentMcp, liveClientRegistry, resolveClientGrant, ClientAccessError } from "./agent-mcp";
 export type { AgentMcpOptions } from "./agent-mcp";
 
-export { createAnswer, getAnswer, definePin, readPin, pinStatus, enqueuePinRefresh, pinnedAnswerHandler, answerFeedback, resetAnswerFeedback, AnswerAccessError } from "./brain/maintained-answers";
+export { createAnswer, getAnswer, definePin, removePin, readPin, pinStatus, enqueuePinRefresh, pinnedAnswerHandler, answerFeedback, resetAnswerFeedback, AnswerAccessError } from "./brain/maintained-answers";
 
 export { putEntity, putRelationship, resolveEntity, queryRelationships, entityReviews, resolveEntityReview, EntityReviewError } from "./brain/entity-relationships";
 export type { EntityDefinition, RelationshipDefinition } from "./brain/entity-relationships";
@@ -338,7 +338,7 @@ export type { GoogleSyncReceipt } from "./brain/google-sync";
 export { connectGoogleAccount } from "./brain/google-setup";
 export type { GoogleBoundarySelection } from "./brain/google-setup";
 
-export { renderServiceLaunchAgent, previewServiceInstallation, previewServiceRemoval, serviceInstallationStatus, installService, uninstallService } from "./service-installation";
+export { renderServiceLaunchAgent, previewServiceInstallation, previewServiceRemoval, serviceInstallationStatus, installService, uninstallService, pauseServiceForMaintenance, resumeServiceAfterMaintenance } from "./service-installation";
 export type { ServiceInstallation, LaunchctlRunner, LaunchctlResult } from "./service-installation";
 
 export { createRuntimeBackup, verifyRuntimeBackup, restoreRuntimeBackup, runtimeBackupOperations, RuntimeBackupError } from "./runtime-backup";
@@ -358,7 +358,7 @@ export { putOpenLoop, setOpenLoopStatus, getOpenLoop, listOpenLoops, OpenLoopErr
 
 export { prepareMeeting, getMeetingPreparation, MeetingError, MEETING_PREPARATION_SOURCE, type MeetingInput } from "./brain/meeting-preparation";
 
-export { enqueueReminder, listReminders, ReminderError } from "./brain/reminders";
+export { enqueueReminder, listReminders, listOwnerReminders, cancelReminder, ReminderError } from "./brain/reminders";
 
 export { DeviceAccessController } from "./device-service";
 export { DeviceInstallation, DeviceAccessError, deviceAccessPaths, type DeviceSettings, type DeviceReceipt, type TailscaleRunner } from "./device-installation";

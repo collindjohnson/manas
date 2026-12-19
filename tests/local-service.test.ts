@@ -98,7 +98,12 @@ test("CLI and stdio MCP share the running service and its worker", async () => {
             await writeFile(mail, "Message-ID: service-fixture\nSubject: imported\n\nMarigold imported evidence.");
             const imported = await run(process.execPath, ["src/cli.ts", "--config", configPath, "brain", "import", "--repo", service.engine.repository.root, "--file", mail, "--format", "eml"]);
             expect(JSON.parse(imported.stdout)).toMatchObject({ ok: true, data: { created: 1, imported: 1 } });
-            expect(await callLocalService(config, "retrieval.search", { query: "Marigold", options: { mode: "keyword" } })).toMatchObject({ results: [{ verifiedText: expect.stringContaining("Marigold imported evidence.") }] });
+            let importedSearch = await callLocalService(config, "retrieval.search", { query: "Marigold", options: { mode: "keyword" } }) as { results: Array<{ verifiedText: string }> };
+            for (let attempt = 0; attempt < 80 && !importedSearch.results.some((result) => result.verifiedText.includes("Marigold imported evidence.")); attempt++) {
+                await new Promise((done) => setTimeout(done, 100));
+                importedSearch = await callLocalService(config, "retrieval.search", { query: "Marigold", options: { mode: "keyword" } }) as typeof importedSearch;
+            }
+            expect(importedSearch).toMatchObject({ results: [{ verifiedText: expect.stringContaining("Marigold imported evidence.") }] });
 			const hook = await runAgentHook(config, "codex", { hook_event_name: "UserPromptSubmit", prompt: "Juniper", session_id: "fixture-session", turn_id: "fixture-turn" });
 			expect(hook).toMatchObject({ hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: expect.stringContaining("Juniper ownership belongs to Maya.") } });
 			const cli = await run(process.execPath, ["src/cli.ts", "--config", configPath, "operation", "retrieval.search", "--repo", service.engine.repository.root, "--input", JSON.stringify({ query: "Juniper" })]);
@@ -179,3 +184,45 @@ test("local service accepts canonical-sized input and rejects oversized requests
   } finally { await service.close(); }
  } finally { await rm(root, { recursive: true, force: true }); }
 }, 15000);
+
+
+test("service discovery tolerates a bounded indexing pause",async()=>{
+ const root=await mkdtemp(join(tmpdir(),"manas-delayed-discovery-"));
+ const config={...defaultConfig({}),stateRoot:join(root,"state")};
+ const paths=localServicePaths(config);
+ const {createServer}=await import("node:http");
+ const server=createServer((request,response)=>{request.resume();setTimeout(()=>{response.setHeader("Content-Type","application/json");response.setHeader("Connection","close");response.end(JSON.stringify({ok:true,data:[]}));},2200);});
+ try {
+  await mkdir(paths.root,{recursive:true});await mkdir(join(paths.socket,".."),{recursive:true});await writeFile(paths.token,"test-owner-token",{mode:0o600});
+  await new Promise<void>((resolve,reject)=>{server.once("error",reject);server.listen(paths.socket,resolve);});
+  const registry=await localServiceRegistry(config);
+  expect(registry.list()).toEqual([]);
+ }finally{await new Promise<void>((resolve)=>server.close(()=>resolve()));await rm(root,{recursive:true,force:true});await rm(join(paths.socket,".."),{recursive:true,force:true});}
+},10000);
+
+test("the migration worker keeps labels pending until the service restarts after cutover", async () => {
+ const root = await mkdtemp(join(tmpdir(), "manas-hold-"));
+ const configFilePath = join(root, "config.json");
+ const options = {config: {...defaultConfig({}), stateRoot: join(root, "state")}, configFilePath, repositoryRoot: join(root, "brain"), storePath: join(root, "store"), worker: false};
+ const context = {scope: "admin" as const, principal:"local-service", tenantId:"local"};
+ const request = configFilePath + ".stage-mlx";
+ try {
+  const setup = await startLocalService(options);
+  try {
+   await writeFile(request, (await setup.engine.repository.getIdentity()).brainId);
+   await setup.engine.store!.query("INSERT INTO brain_jobs(id,tenant_id,type,payload,status,priority,max_attempts,available_at) VALUES ('hold-test','local','topic-labeling','{}','pending',100,3,now())");
+  } finally { await setup.close(); }
+  const staging = await startLocalService(options);
+  try {
+   await rm(request);
+   await staging.engine.operations.execute(context,"jobs.run-one",{});
+   expect(await staging.engine.store!.query("SELECT status,attempts FROM brain_jobs WHERE id='hold-test'")).toEqual([{status:"pending",attempts:0}]);
+  } finally { await staging.close(); }
+  const switched = await startLocalService(options);
+  try {
+   // The intentionally empty payload is rejected only when the job is released.
+   await switched.engine.operations.execute(context,"jobs.run-one",{}).catch(()=>{});
+   expect(await switched.engine.store!.query("SELECT attempts FROM brain_jobs WHERE id='hold-test'")).toEqual([{attempts:1}]);
+  } finally { await switched.close(); }
+ } finally { await rm(root,{recursive:true,force:true}); }
+},20000);

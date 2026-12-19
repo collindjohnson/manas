@@ -1,0 +1,55 @@
+const screens = {
+ home: ["Home", "See what is ready, what changed, and what needs attention."],
+ search: ["Search", "Find conversations, notes, and meetings, then open their sources."],
+ library: ["Library", "Browse memories, pinned questions, commitments, and meeting preparation."],
+ items: ["Library · All content", "Browse, edit, move, recover, and export notes and imported content."],
+ connections: ["Connections", "Connect sources, choose what to import, and keep information current."],
+ activity: ["Activity", "Follow imports and background work, inspect failures, and retry or cancel."],
+ settings: ["Settings", "Manage models, client access, and advanced administration."],
+ overview: ["Home", "See what is ready, what changed, and what needs attention."],
+ memories: ["Library · Memories", "Recall, add, correct, and recover saved memories."],
+ questions: ["Library · Pinned questions", "Keep useful answers current as their supporting evidence changes."],
+ loops: ["Library · Commitments & reminders", "Review cited commitments and request local reminders."],
+ meetings: ["Library · Meeting preparation", "Prepare with participants, recent interactions, and open commitments."],
+ entities: ["Library · Entities & relationships", "Browse identities, update them from cited evidence, and follow their connections."],
+ sources: ["Connections · Google and models", "Choose what enters your brain and check local model health."],
+ "chat-sources": ["Connections · Web chats", "Connect browser sessions and manage chat history sync."],
+ proposals: ["Settings · Review changes", "Inspect evidence before accepting maintenance changes."],
+ jobs: ["Activity", "See durable work, failures, and cancellation status."],
+ access: ["Settings · Client access", "Manage access for agents and connected devices."],
+};
+function navigateToItem(path) {
+ if (typeof path !== "string" || !path) return;
+ const query = new URLSearchParams({ screen: "items", item: path });
+ history.pushState({ screen: "items", item: path }, "", location.pathname + "?" + query.toString());
+ load("items", true);
+}
+function navigateToActivityRun(runId) {
+ if (typeof runId !== "string" || !runId) return;
+ const query = new URLSearchParams({ screen: "activity", run: runId });
+ history.pushState({ screen: "activity", run: runId }, "", location.pathname + "?" + query.toString());
+ load("activity", true);
+}
+function navigateToConnection(connectionId) {
+ if (typeof connectionId !== "string" || !connectionId) return;
+ const query = new URLSearchParams({ screen: "connections", connection: connectionId });
+ history.pushState({ screen: "connections", connection: connectionId }, "", location.pathname + "?" + query.toString());
+ load("connections", true);
+}
+function scheduleActivityPoll(request, delay = 2000) {
+ clearTimeout(activityTimer);
+ activityTimer = setTimeout(async () => {
+  if (request !== generation || screen !== "activity") return;
+  if (document.visibilityState !== "visible") { scheduleActivityPoll(request, 10000); return; }
+  const active = await render.jobs($("content"), () => request === generation);
+  scheduleActivityPoll(request, active ? 2000 : 10000);
+ }, delay);
+}
+async function load(next = screen, moveFocus = false) {
+ clearTimeout(activityTimer); activityTimer = undefined;
+ screen = next; const request = ++generation, content = $("content"); content.replaceChildren(); message("Loading…");
+ $("heading").textContent = screens[screen][0]; $("description").textContent = screens[screen][1]; if (moveFocus) $("heading").focus({ preventScroll: true });
+ for (const node of document.querySelectorAll("[data-screen]")) node.setAttribute("aria-current", node.dataset.screen === (screen === "overview" ? "home" : ["memories", "questions", "loops", "meetings", "items", "entities"].includes(screen) ? "library" : ["sources", "chat-sources"].includes(screen) ? "connections" : ["proposals", "access"].includes(screen) ? "settings" : screen === "jobs" ? "activity" : screen) ? "page" : "false");
+ try { await render[screen](content, () => request === generation); if (request === generation) { message(""); if (screen === "activity") scheduleActivityPoll(request, 2000); } }
+ catch (error) { if (request === generation) message(error.message, true); }
+}
