@@ -1,267 +1,202 @@
 # Manas
 
-Manas is a local-first, Git-backed knowledge system for syncing, indexing, and searching AI conversations and other personal knowledge sources. Your canonical knowledge lives in a repository you own; rebuildable indexes, embeddings, credentials, and runtime state remain local.
+Manas turns AI conversations, notes, meetings, and work records into searchable Markdown on your Mac. Search by keyword without a model, or connect a local model for semantic search. A **brain** is a Git repository you own. You can open it in Obsidian, inspect changes in Git, and trace search results back to the source.
 
-## Quick start
+[Download v0.2.1](https://github.com/collindjohnson/manas/releases/tag/v0.2.1) · [Start a brain](#start-a-brain) · [Sync local chats](#sync-local-chats) · [Connect sources](#connect-sources) · [Back up and restore](#back-up-and-restore)
+
+## What changed in v0.2.1
+
+This patch improves backup and recovery. Manas keeps the operational database locked until its owner closes it or exits. Concurrent maintenance updates preserve task progress, and closing the task page lets the maintenance process exit. If a restart fails after a successful restore, you can retry the restart without repeating the restore.
+
+Backup manifests, database formats, CLI commands, and public APIs remain compatible with v0.2.0. See the [release notes](https://github.com/collindjohnson/manas/releases/tag/v0.2.1) for details.
+
+## Install on macOS
+
+Download **one ZIP** and [SHA256SUMS](https://github.com/collindjohnson/manas/releases/download/v0.2.1/SHA256SUMS) into an empty folder. The ZIP contains the command-line tool, which runs without Bun. You need Git for the brain and a browser for the management interface.
+
+| Mac | Download |
+| --- | --- |
+| Apple silicon | [manas-darwin-arm64.zip](https://github.com/collindjohnson/manas/releases/download/v0.2.1/manas-darwin-arm64.zip) |
+| Intel | [manas-darwin-x64.zip](https://github.com/collindjohnson/manas/releases/download/v0.2.1/manas-darwin-x64.zip) |
+
+Open Terminal in that folder. For Intel, change `arm64` to `x64` on the first line. The manifest lists both ZIPs, so check only the one you downloaded.
 
 ```sh
-bun install
-bun run src/cli.ts setup --detect-only --json
-bun run src/cli.ts setup --preview --json
-# After reviewing the preview:
-bun run src/cli.ts setup --yes --no-schedule --json
+archive=manas-darwin-arm64.zip
+awk -v file="$archive" '$2 == file' SHA256SUMS | shasum -a 256 -c - &&
+  unzip "$archive" &&
+  codesign --verify --strict --verbose=2 ./manas
 ```
 
-This source-checkout flow is intended for development and manual synchronization. For self-installation and the daily macOS scheduler, use a release binary as described below. `setup` detects local Claude Code, Codex, Pi, Cursor, and Grok chats and previews the first sync. Synced Markdown stays in Manas's own data area by default.
-
-To use an Obsidian vault or another archive location:
+Stop if the checksum or signature check fails. The builds are ad-hoc signed and have GitHub build provenance. Apple has not notarized them. If macOS blocks a verified download, review the warning before allowing it in Privacy & Security.
 
 ```sh
-bun run src/cli.ts setup --preview --archive <archive-path> --json
+./manas install
+export PATH="$HOME/.local/bin:$PATH"
+manas --version
 ```
 
-The knowledge-repository workflow remains available separately:
+Expect `0.2.1`. The installer creates or upgrades `~/.local/bin/manas`. Add the `export` line to your shell profile if a new terminal cannot find it. When upgrading, restart the service so it runs the same version as the CLI.
+
+## Start a brain
+
+For a fresh installation, choose a new folder for the Git repository and a separate folder for the PGlite database. The database holds the search index, jobs, and sync progress. Keep it outside the Git repository.
 
 ```sh
-bun run src/cli.ts brain init --repo <knowledge-repository>
-bun run src/cli.ts capture "A thought worth keeping" --repo <knowledge-repository>
-bun run src/cli.ts brain index --repo <knowledge-repository> --store <local-pglite-directory>
-bun run src/cli.ts brain search --repo <knowledge-repository> --store <local-pglite-directory> --query "what did we decide?"
+brain="$HOME/.local/share/manas/brain"
+store="$HOME/.local/state/manas/runtime"
+manas brain init --repo "$brain"
+manas remember --repo "$brain" --store "$store" \
+  --input '{"text":"Maya owns the Juniper project.","provenance":{"sourceType":"user"},"idempotencyKey":"juniper-owner"}'
+manas recall --repo "$brain" --store "$store" --input '{"query":"Juniper"}'
 ```
 
-The `brain` commands create and maintain Markdown pages in a separate Git repository. Every mutation is revision- and commit-aware, deletion is recoverable, and indexing reads an immutable Git snapshot. Manas also imports local exports from supported AI tools and can synchronize local Markdown and text folders.
+The result should include “Maya owns the Juniper project.” You can also open the brain folder as an [Obsidian vault](docs/brain-vault.md).
 
-## Canonical personal brain
+### Open the browser interface
 
-[Daily integrations](docs/daily-integrations.md) covers guided setup, client selection, scheduling and recovery for Drive, GA4, Notion, Asana, Linear, GitHub, Vercel, Sentry, Search Console and Stripe.
+In the same terminal, start the foreground service. Leave it running while you use the interface or scheduled integrations.
 
-For the shared runtime, create a configuration outside the brain. For example:
+```sh
+manas service start --repo "$brain" --store "$store"
+```
+
+In another terminal, check the service and open the [owner interface](docs/owner-ui.md). If you use a new terminal for later examples, set `brain` and `store` there too.
+
+```sh
+manas service status
+manas ui open
+```
+
+Use the interface to search and correct memories, review sources, monitor jobs, and inspect storage. The sign-in link is private, works once, and expires after 60 seconds. Use `manas service stop` to stop a foreground service. For automatic startup at login, see [macOS service installation](docs/macos-service.md).
+
+## Sync local chats
+
+Chat sync can run independently of a brain. By default, `setup` writes Markdown to `~/.local/share/manas/archive`. Creating a brain or starting its service does **not** redirect chat sync. To move an archive into Git, follow the [migration and activation guide](docs/runbooks/operator.md#archive-migration-and-canonical-selection). After activation, [sync and export imports](docs/canonical-sync.md) write to the selected brain.
+
+Detect local Claude Code, Codex, Pi, Cursor, and Grok sessions, then preview the first sync.
+
+```sh
+manas setup --detect-only --json
+manas setup --preview --no-schedule --json
+```
+
+Review the destination, source counts, and proposed changes. To use a different folder, pass the same `--archive "/absolute/path"` to both preview and setup.
+
+**Already have a custom configuration?** Save a copy first. `setup --yes` rewrites the file with setup paths and can remove custom provider settings.
+
+Once you approve the preview, run a manual sync and search the archive.
+
+```sh
+manas setup --yes --no-schedule --json
+manas index
+manas search "what did we decide?" --keyword-only
+```
+
+For daily chat sync on macOS, omit `--no-schedule` from the preview and the approved sync. This scheduler is separate from the brain service. Use `manas sync --dry-run` to preview later updates, `manas sync` to apply them, and `manas sync-status` to check progress. An agent can follow the [setup skill](skills/setup-manas/SKILL.md) to preview changes and ask for approval.
+
+## Connect sources
+
+| Source | How to bring it into Manas |
+| --- | --- |
+| ChatGPT and Claude exports | Use `manas import chatgpt "/path/to/export.zip"` or `manas import claude "/path/to/export.json"`. Both accept ZIP or JSON. |
+| ChatGPT web history | The [owner-only connector](docs/chat-connectors.md) uses a dedicated Chrome profile on macOS and the running service. Daily sync is optional. Use exports for Claude while its browser reader awaits verification. |
+| Google Drive, Notion, Asana, Linear, GitHub, Vercel, Sentry, GA4, Search Console, Stripe | [Daily integrations](docs/daily-integrations.md) let you select resources per account and client, preview a sample, and schedule each selection independently. |
+| Gmail, Google Calendar, Google Contacts | [Read-only Google ingestion](docs/google-ingestion.md) supports account and source selection. |
+| Fathom | [Sync meeting transcripts](docs/fathom.md) and optionally download recordings. |
+| Local files | Use `manas brain sources-sync --repo "$brain" --source-path "/path/to/notes"` for Markdown and text. The `brain import` command supports EML, MBOX, ICS, and meeting files. |
+
+For example, with the service running, use `manas integrations drive setup` to authorize an account, choose a folder or shared drive, and review the sample before queuing the first import and daily sync. Only selected resources are imported. The daily integrations were tested with fixtures. Verify the first results against your live account.
+
+## Search and privacy
+
+Manas checks `--config` first, then `MANAS_CONFIG_FILE`, then `~/.config/manas/config.json`. Without a configuration file, it uses built-in defaults. Use the same configuration for the CLI and service. `MANAS_STATE` selects the state directory and `MANAS_BRAIN_REPOSITORY` supplies a repository path when you omit `--repo` on brain commands. Store configuration, credentials, and runtime files outside the brain.
+
+Keyword search works without a model. For semantic search, merge the following example into your configuration if you have a local Ollama server with `nomic-embed-text` installed. Preserve existing paths and provider settings.
 
 ```json
 {
-  "stateRoot": "/absolute/manas-state",
-  "archiveRoot": "/absolute/retained-archive",
   "providers": {
-    "generation": {
-      "endpoint": "http://127.0.0.1:11434/v1/chat/completions",
-      "model": "qwen3.8:27b",
+    "embedding": {
+      "endpoint": "http://127.0.0.1:11434/v1/embeddings",
+      "model": "nomic-embed-text",
+      "dimensions": 768,
       "privacy": "local"
     }
   }
 }
 ```
 
-Replace the absolute paths and select an installed local model, or omit
-`providers` to start with lexical retrieval. Initialize a new brain and start the
-foreground service:
+Restart the service after changing providers. For the Git brain above, use the same repository and store for indexing and search.
 
 ```sh
-manas --config /absolute/manas.json brain init --repo /absolute/brain
-manas --config /absolute/manas.json service start --repo /absolute/brain
+manas brain index --repo "$brain" --store "$store"
+manas brain embed --repo "$brain" --store "$store"
+manas brain search --repo "$brain" --store "$store" --query "project owner" --semantic
 ```
 
-From another terminal:
+For a standalone chat archive, run `manas index` after changing models, then `manas search "project owner" --semantic-only`. Use `--explain` to inspect ranking. Manas uses local inference endpoints. Legacy ZeroEntropy settings do not enable a hosted fallback. Connected sources still contact their providers. Protect the brain, its Git history, and backups as private data.
+
+## Agents and MCP
+
+Preview the [Codex or Claude Code integration](docs/agent-integration.md) before installing skills, hooks, and MCP access. Capture is opt-in. Codex also requires you to review and trust hooks in `/hooks`.
 
 ```sh
-manas --config /absolute/manas.json remember --input '{"text":"Juniper owner is Maya.","provenance":{"sourceType":"user"},"idempotencyKey":"juniper-owner"}'
-manas --config /absolute/manas.json recall --input '{"query":"Juniper"}'
-manas --config /absolute/manas.json agents preview codex
-manas --config /absolute/manas.json ui open
+manas --config /absolute/path/manas.json agents preview codex
 ```
 
-CLI, MCP, hooks and background jobs share this service, its authorization and
-configured providers. The service exclusively owns PGLite; Git remains canonical.
-Operational state stays outside the brain. Install and verify Codex or Claude
-Code with the [agent integration guide](docs/agent-integration.md), including
-explicit Codex hook trust and opt-in capture. Use the
-[macOS service guide](docs/macos-service.md) for persistent startup.
+Replace the path with your configuration file and use `claude-code` for Claude Code. `manas serve` starts MCP over stdio. For HTTP, set `MANAS_MCP_TOKEN` to a private random token of at least 16 characters, restrict `MANAS_MCP_SCOPES` to the access required, and use `manas serve --http-port 29432`. See [device access](docs/device-access.md) before enabling remote clients.
 
-For an existing archive, follow the [migration and cutover flow](docs/runbooks/operator.md#archive-migration-and-canonical-selection)
-instead of replacing it: backup, preview, resumable copy, shadow retrieval,
-explicit activation, and retained rollback receipts. Existing sync adapters and
-consumer export imports remain available.
+## Back up and restore
 
-## Local semantic search with Ollama
-
-Run an OpenAI-compatible embedding endpoint locally, then index embeddings into the local PGLite store:
+Stop the foreground service first. For a login service, follow the [unload and reinstall steps](docs/macos-service.md) so it stays stopped. Use the paths from [Start a brain](#start-a-brain) and a new destination for each backup.
 
 ```sh
-ollama pull nomic-embed-text
-bun run src/cli.ts brain embed --repo <knowledge-repository> --store <local-pglite-directory> --embedding-endpoint http://127.0.0.1:11434/v1/embeddings --embedding-model nomic-embed-text --embedding-dimensions 768
+manas backup create --repo "$brain" --store "$store" --to "$HOME/manas-backup"
+manas backup verify --from "$HOME/manas-backup"
 ```
 
-Use the same endpoint, model, and dimensions for semantic retrieval. You can instead configure `providers.embedding` once and run `brain embed` without model flags. When the shared service is running, model flags must match its configuration. Vectors stay in local PGLite; Markdown in the knowledge repository is unchanged.
-
-To use the same local provider for the default archived-chat index and MCP `search` tool, put it in the configuration written by `manas setup`. Installed commands automatically load the setup-generated user configuration:
+A backup includes the Git history, working files, and operational database. If your chat archive lives outside the brain, include it in your own backups. To test recovery, restore into a new directory.
 
 ```sh
-manas index
-manas search "what did we decide?" --semantic-only
+manas backup restore --from "$HOME/manas-backup" --to "$HOME/manas-restored"
 ```
 
-Configuration-file selection follows `--config`, then `MANAS_CONFIG_FILE`, then the setup-generated `.config/manas/config.json` file in your home directory, and finally built-in defaults. `--config` is global and may appear before or after the command. Legacy archive indexing and semantic retrieval use the configured local embedding provider. Without a local model, lexical retrieval remains available; semantic-only retrieval reports missing local configuration. Retained ZeroEntropy settings do not activate a hosted fallback. `manas serve` uses the same configuration for MCP search.
+Check for `restore-receipt.json` in the restored directory. Restored sessions and access tokens are revoked. Reconnect sources, review jobs, and enable schedules explicitly. The [backup and restore guide](docs/backup-restore.md) covers restarting the restored installation and troubleshooting with `MANAS_MAINTENANCE_TIMINGS=1`.
 
-`embeddinggemma-2` uses separate query and document retrieval prefixes, recorded in the embedding fingerprint. After switching models, run `manas index` to generate the replacement vectors; previous model vectors remain separate. Archive search uses shared project and repository relationships only to break retrieval-score ties, so dense clusters of approval logs cannot override stronger query matches.
+## Scheduler repair and uninstall
 
-Normal archive searches prefer conversations over machine-generated approval transcripts and injected context records. Queries that explicitly ask about approvals, permissions, authorization, or the injected context use the full relevance ranking. `--explain` includes `sourcePriority` so this preference is visible.
+- To repair the daily chat scheduler, check the configured archive and run `manas setup --repair --yes --json` from the installed binary.
+- Existing `chat-history-sync` jobs remain in place by default. Add `--retire-legacy` to an approved setup only when ready to retire the old job. Keep the timestamped backup of its plist and manifest for rollback.
+- Before removing `~/.local/bin/manas`, unload any daily chat job and [uninstall the login service](docs/macos-service.md) if installed. Keep the archive, brain, and state until you have verified your backups.
 
-## Commands
+## More guides
 
-```sh
-manas [--config <path>] setup [--archive <path>] [--yes] [--no-schedule] [--detect-only|--preview|--repair] [--retire-legacy] [--json]
-manas [--config <path>] sync [--provider <name>] [--dry-run|--scheduled]
-manas install
-manas [--config <path>] sync-status
-manas import chatgpt <zip-or-json>
-manas import claude <zip-or-json>
-manas brain init --repo <knowledge-repository>
-manas brain index --repo <knowledge-repository> --store <local-pglite-directory>
-manas brain search --repo <knowledge-repository> --store <local-pglite-directory> --query <query>
-manas serve
-```
-
-Run commands during development with `bun run src/cli.ts`. The package also exposes a TypeScript API:
-
-```ts
-import { BrainRepository, openPgliteBrainStore, indexBrainRepository } from "manas";
-```
-
-## Set up Manas with a coding agent
-
-The repository includes the [setup-manas skill](skills/setup-manas/SKILL.md) for Codex and other skill-aware agents. This vendor-neutral prompt also works with Claude Code, Pi, and similar terminal agents:
-
-> Set up Manas chat sync on this computer. First detect supported local coding-agent chats and show me the results. Use Manas's default archive unless I choose another location. Preview every create and update, stop on failures, and ask for my explicit approval before performing the initial sync or enabling the daily scheduler. Verify the archive and scheduler when finished.
-
-Agents should use the structured two-stage flow:
-
-```sh
-manas setup --detect-only --json
-manas setup --preview --json
-# Run only after the user approves the preview:
-manas setup --yes --json
-```
-
-Use `--archive <path>` consistently in the preview and final command when the user selects an external archive. Use `--no-schedule` for manual sync only.
-
-ChatGPT web history can be synchronized through the owner-only [web chat connector](docs/chat-connectors.md). Consumer Claude conversations remain available through export imports until its browser reader passes live acceptance. Automatic local discovery covers Claude Code, Codex, Pi, Cursor, and Grok.
-
-## Configuration and privacy
-
-Setup stores the chat archive, state, logs, and non-secret configuration in Manas-owned user data locations by default. `setup --detect-only --json` reports the resolved paths before anything is written. Supply `--archive` only when chats should live in an external vault or folder.
-
-All product environment variables use the `MANAS_` prefix. Set `MANAS_STATE` to choose local state storage and `MANAS_BRAIN_REPOSITORY` (or `--repo`) to choose the knowledge repository.
-
-`serve` starts a local MCP server. For loopback HTTP MCP, set a non-secret local token with `MANAS_MCP_TOKEN` and use `MANAS_MCP_SCOPES` to restrict access. Do not put credentials or local state inside the repository.
-
-Manas-managed inference uses configured local models through loopback endpoints.
-Hosted privacy settings and explicit Ollama `:cloud` / `-cloud` model selectors
-are rejected. Provider requests do not follow redirects. The request deadline
-covers the complete response body, and responses are limited to 16 MiB.
-Use a trusted local inference service; a loopback address alone cannot prove what
-an independently configured proxy does internally.
-
-Lexical retrieval works without models. Generation reports an actionable local
-configuration error. Legacy ZeroEntropy configuration and archived data are
-retained but do not trigger retrieval, generation, or health requests to that
-service. Command-based generation is not an automatic fallback.
+- [Maintained answers and feedback](docs/maintained-answers.md) and [meetings, commitments, and reminders](docs/meeting-preparation.md)
+- [Entities and relationships](docs/relationships.md), [identity review](docs/entity-review.md), and [maintenance proposals](docs/maintenance.md)
+- [Queued agent tasks](docs/agent-execution.md) and [operator runbooks](docs/runbooks/README.md)
 
 ## Development
 
+From a source checkout, use Bun 1.3.14 to match CI. Use `bun run src/cli.ts` in place of `manas` for manual commands. Self-installation, scheduler repair, and scheduled chat sync require a release binary.
+
 ```sh
-bun run full-verification
+bun install --frozen-lockfile
+bun run src/cli.ts --version
+bun run src/cli.ts setup --detect-only --json
 ```
 
-The release gate validates capability parity, runbooks, a disposable pgvector/PostgreSQL contract, secret scanning, tests, typechecking, formatting, build output, and `git diff --check`.
+Run `bun run full-verification` with Docker available for the PostgreSQL and pgvector checks. Run `bun run evaluation:check` separately for [retrieval regression tests](docs/retrieval-evaluation.md).
 
-## Releases
-
-Releases are created by pushing a version tag that exactly matches `package.json`, for example `v0.2.1`. The release workflow reruns the full verification gate, compiles native macOS binaries (`manas-darwin-arm64` and `manas-darwin-x64`), applies an ad-hoc signature, and publishes both with a `SHA256SUMS` checksum manifest and GitHub build-provenance attestations. Release binaries are not signed with an Apple Developer ID or notarized by Apple.
-
-To prepare the same artifacts locally:
+To build both macOS binaries locally from the v0.2.1 checkout, run the following commands.
 
 ```sh
 MANAS_RELEASE_TAG=v0.2.1 bun run build:release
 (cd dist && shasum -a 256 -c SHA256SUMS)
 ```
 
-The tag check prevents publishing binaries whose package version and release version differ.
-
-## Installing a release binary
-
-Choose the artifact that matches your Mac: `manas-darwin-arm64` for Apple Silicon and `manas-darwin-x64` for Intel. Download its ZIP and the matching `SHA256SUMS` release asset, then verify the checksum from the directory containing both files:
-
-```sh
-shasum -a 256 -c SHA256SUMS
-unzip manas-darwin-arm64.zip
-```
-
-Replace `darwin-arm64` with `darwin-x64` for an Intel Mac. Because the public binaries are not Apple-notarized, macOS may quarantine the downloaded executable. After verifying the checksum, remove quarantine from that executable:
-
-```sh
-xattr -d com.apple.quarantine manas
-chmod +x manas
-env PATH=".:$PATH" manas install
-export PATH="$HOME/.local/bin:$PATH"
-manas --version
-manas setup --detect-only --json
-manas setup --preview --json
-# After reviewing the preview:
-manas setup --yes --json
-```
-
-The `install` subcommand atomically installs or upgrades the user-local `manas` command. Add the displayed `PATH` export to your shell profile if a later terminal cannot find it. A source checkout is supported for development and manual `--no-schedule` sync only; scheduling, repair, and self-install require a release binary.
-
-For a safe first run, use the detect and preview commands shown above before `setup --yes`. Scheduled runs leave secure receipts below the configured state directory. Archive Markdown, local state, logs, PGlite data, configuration, and scheduler plist files remain on the machine; inspect the setup JSON for resolved locations.
-
-## Repair, legacy restoration, and uninstall
-
-On macOS, use the installed release binary to repair a scheduler only after reviewing the current configuration and expected archive:
-
-```sh
-manas setup --repair --yes --json
-```
-
-Legacy chat-history-sync jobs are retained by default. After explicit consent, retire one with `manas setup --retire-legacy --yes --json`. Its timestamped backup contains a manifest and the original plist. To restore it, copy that plist back into the user LaunchAgents directory and load it with `launchctl bootstrap` for the current GUI user.
-
-To uninstall Manas, unload or retire the scheduler first, remove the installed `manas` binary and configuration, then delete archive and state directories only if their retained conversation data is no longer wanted.
-
-If macOS still blocks a checksum-verified release after quarantine is removed, inspect its ad-hoc signature with `codesign --verify --strict --verbose=2 manas` and obtain a fresh release artifact if verification fails. For release troubleshooting, include the selected architecture, `manas --version`, setup JSON, receipt status, and the safe log paths reported by setup.
+The local build checksums cover raw binaries. The [release workflow](.github/workflows/release.yml) verifies the matching version tag, signs and tests each native binary, and publishes checksums for the packaged ZIPs.
 
 ## License
 
 [MIT](LICENSE) © 2026 Collin Johnson.
-
-Maintained questions, answer freshness, and revision-bound ratings are documented in
-[Maintained answers and feedback](docs/maintained-answers.md).
-
-[Entities and relationships](docs/relationships.md) describes cited entity records,
-merge proposals, and bounded relationship queries.
-
-[Google ingestion](docs/google-ingestion.md) documents read-only OAuth setup,
-Keychain credentials, account and boundary selection, durable cursors and recurring ingestion.
-
-[Web chat connectors](docs/chat-connectors.md) documents browser sign-in, preview,
-backfill, provider readiness, schedules and profile handling.
-
-[Fathom sync](docs/fathom.md) covers personal Keychain connection, transcript backfill,
-daily reconciliation, and optional local recording downloads.
-
-[Obsidian brain vault](docs/brain-vault.md) documents the canonical vault, generated index, and safe note editing.
-
-See [macOS canonical service](docs/macos-service.md) for persistent runtime installation, startup recovery, status, and ownership-aware removal.
-
-See [backup and restore](docs/backup-restore.md) for consistent offline snapshots and a fresh-install recovery flow.
-
-See [entity identity review](docs/entity-review.md) for owner merge, separation, rejection, and interrupted-review recovery.
-
-See [canonical session synchronization](docs/canonical-sync.md) for sync/import routing after cutover, stable archive identities, resumable receipts, and user-edit preservation.
-
-See [durable catalog execution](docs/agent-execution.md) for queued tool plans, persisted step results, cancellation, budgets, and opt-in managed graph writes.
-
-Canonical maintenance scans and review proposals: [maintenance guide](docs/maintenance.md).
-
-See [meetings, commitments, and reminders](docs/meeting-preparation.md) and the [owner browser UI](docs/owner-ui.md) for cited preparation, durable local delivery, and same-origin administration.
-
-Retrieval regression checks run with `bun run evaluation:check`. They retain the original baseline and independently gate 29 development and 29 held-out lifecycle queries, including withdrawal/rebuild suppression, exact citations, permission changes, and bounded relationship chains. See [evaluation methodology and baseline provenance](docs/retrieval-evaluation.md).
-
-Optional selected-device MCP access is documented in [Device access](docs/device-access.md), including preview, ownership-aware removal, explicit Funnel exposure, and recovery.
