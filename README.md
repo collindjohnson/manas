@@ -175,12 +175,12 @@ The release gate validates capability parity, runbooks, a disposable pgvector/Po
 
 ## Releases
 
-Releases are created by pushing a version tag that exactly matches `package.json`, for example `v0.2.0`. The release workflow reruns the full verification gate, compiles native macOS binaries (`manas-darwin-arm64` and `manas-darwin-x64`), applies an ad-hoc signature, and publishes both with a `SHA256SUMS` checksum manifest and GitHub build-provenance attestations. Release binaries are not signed with an Apple Developer ID or notarized by Apple.
+Releases are created by pushing a version tag that exactly matches `package.json`, for example `v0.2.1`. The release workflow reruns the full verification gate, compiles native macOS binaries (`manas-darwin-arm64` and `manas-darwin-x64`), applies an ad-hoc signature, and publishes both with a `SHA256SUMS` checksum manifest and GitHub build-provenance attestations. Release binaries are not signed with an Apple Developer ID or notarized by Apple.
 
 To prepare the same artifacts locally:
 
 ```sh
-MANAS_RELEASE_TAG=v0.2.0 bun run build:release
+MANAS_RELEASE_TAG=v0.2.1 bun run build:release
 (cd dist && shasum -a 256 -c SHA256SUMS)
 ```
 

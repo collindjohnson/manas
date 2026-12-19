@@ -3,6 +3,7 @@ import { chmod, lstat, mkdir, open, readFile, rename, rm } from "node:fs/promise
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { join, resolve } from "node:path";
 import type { Config } from "./config";
+import { timeMaintenance } from "./maintenance-timing";
 import { createRuntimeBackup, restoreRuntimeBackup } from "./runtime-backup";
 import { applyArchiveMigration } from "./archive-migration";
 import { activateCanonicalArchive, loadCanonicalSelection, rollbackCanonicalArchive } from "./canonical-runtime";
@@ -68,6 +69,27 @@ async function writeRecord(stateRoot: string, value: LocalTaskRecord) {
  try { await file.writeFile(JSON.stringify(value) + "\n"); await file.sync(); } finally { await file.close(); }
  try { await rename(temporary, destination); const directory = await open(root, "r"); try { await directory.sync(); } finally { await directory.close(); } } finally { await rm(temporary, { force: true }); }
 }
+// The owner service and maintenance process can update the same task concurrently.
+// Serialize read-modify-write operations across processes to preserve handoff,
+// authentication and terminal state in the durable receipt.
+async function updateRecord(stateRoot: string, id: string, update: (record: LocalTaskRecord) => void) {
+ const root = await secureRoot(stateRoot), deadline = performance.now() + 10_000;
+ let release: (() => void) | undefined;
+ while (!release) {
+  try { release = await acquireStoreOwnership(join(root, ".record-lock")); }
+  catch (error) {
+   if (!(error instanceof StoreOwnedError) || performance.now() >= deadline) throw error;
+   await delay(10);
+  }
+ }
+ try {
+  const record = await readRecord(stateRoot, id);
+  update(record);
+  record.updatedAt = new Date().toISOString();
+  await writeRecord(stateRoot, record);
+  return record;
+ } finally { release(); }
+}
 export async function prepareLocalManagerTask(config: Config, context: { configPath: string; repositoryRoot: string; storePath: string }, input: LocalManagerTaskInput) {
  const approved = input.kind === "backup.create"
   ? { kind: input.kind, repositoryRoot: absolute(input.repositoryRoot, "Repository"), storePath: absolute(input.storePath, "Operational store"), destination: absolute(input.destination, "Backup destination") }
@@ -81,9 +103,10 @@ export async function prepareLocalManagerTask(config: Config, context: { configP
  return { id, ticket };
 }
 export async function markLocalManagerHandoff(stateRoot: string, id: string) {
- const record = await readRecord(stateRoot, id);
- if (record.phase !== "waiting" || record.handoffAt) throw new Error("local manager task is not waiting for handoff");
- record.handoffAt = new Date().toISOString(); record.updatedAt = record.handoffAt; await writeRecord(stateRoot, record);
+ await updateRecord(stateRoot, id, (record) => {
+  if (record.phase !== "waiting" || record.handoffAt) throw new Error("local manager task is not waiting for handoff");
+  record.handoffAt = new Date().toISOString();
+ });
 }
 function publicTaskError(error: unknown) {
  const value = error as { code?: string; suggestedFix?: string };
@@ -95,6 +118,9 @@ function publicTaskError(error: unknown) {
  const message = raw.includes("/") ? "The operation could not finish. Review the selected folders and try again." : raw;
  return { code: value.code ?? "maintenance_failed", message, suggestedFix: value.suggestedFix ?? "The original installation was preserved where possible. Inspect service status and retry from Settings." };
 }
+function canStartService(record: LocalTaskRecord) {
+ return record.kind === "service.stop" && record.phase === "complete" && record.result?.restarted !== true || record.kind !== "service.uninstall" && record.phase === "failed" && record.error?.code === "service_restart_failed";
+}
 function publicRecord(record: LocalTaskRecord) {
  const nextStep = record.phase === "complete"
   ? record.kind === "service.uninstall" ? "Manas service was removed." : record.kind === "service.stop" ? record.result?.restarted === true ? "Manas is running again. Open the owner workspace and sign in with a fresh link." : "Manas is stopped. Start it here when you are ready to resume the service." : "Sign in to Manas again after the service restarts."
@@ -103,7 +129,7 @@ function publicRecord(record: LocalTaskRecord) {
     ? "Manas could not restart. Choose Start Manas here to retry; after it starts, open Manas and sign in for a fresh owner sign-in."
     : "Review the recovery step, then retry from Settings."
    : "Keep this page open while maintenance runs.";
- const canStart = record.kind === "service.stop" && record.phase === "complete" && record.result?.restarted !== true || record.kind !== "service.uninstall" && record.phase === "failed" && record.error?.code === "service_restart_failed";
+ const canStart = canStartService(record);
  return { id: record.id, kind: record.kind, phase: record.phase, createdAt: record.createdAt, updatedAt: record.updatedAt, result: record.result ?? null, error: record.error ?? null, restartRequired: record.kind !== "service.uninstall" && (record.kind !== "service.stop" || record.result?.restarted === true), canStart, nextStep };
 }
 const managerHtml = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Manas maintenance</title><link rel="stylesheet" href="/app.css"></head><body><main><h1>Manas maintenance</h1><p id="message" role="status" aria-live="polite">Connecting to this task…</p><section id="task" aria-live="polite"></section><a id="reopen" hidden href="#">Open Manas and sign in</a></main><script src="/app.js" defer></script></body></html>`;
@@ -117,7 +143,8 @@ async function requestBody(req: IncomingMessage) {
  const value = JSON.parse(Buffer.concat(chunks).toString("utf8")); if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("a JSON object is required"); return value as Record<string, unknown>;
 }
 export async function startLocalManagerServer(config: Config, id: string, dependencies: { reopen?: () => Promise<{ url: string }>; start?: () => Promise<void> } = {}) {
- const task = await readRecord(config.stateRoot, id), ticketName = "manas_task_" + id.slice(0, 8); let origin = ""; const starting = new Set<string>();
+ await readRecord(config.stateRoot, id);
+ const ticketName = "manas_task_" + id.slice(0, 8); let origin = ""; const starting = new Set<string>();
  const server = createServer(async (req, res) => {
   res.setHeader("Cache-Control", "no-store"); res.setHeader("X-Content-Type-Options", "nosniff"); res.setHeader("Referrer-Policy", "no-referrer"); res.setHeader("X-Frame-Options", "DENY");
   res.setHeader("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
@@ -127,27 +154,37 @@ export async function startLocalManagerServer(config: Config, id: string, depend
    if (req.method !== "POST" || req.headers.origin !== origin) throw new Error("Use the same-origin maintenance page.");
    const value = await requestBody(req);
    if (req.url === "/api/login") {
-    const current = await readRecord(config.stateRoot, id), ticket = typeof value.ticket === "string" ? value.ticket : "";
-    if (current.ticketUsedAt || Date.parse(current.ticketExpiresAt) <= Date.now() || !matchesHash(ticket, current.ticketHash)) throw new Error("This maintenance link expired or was already used. Return to Manas and start again.");
-    const session = randomBytes(32).toString("base64url"), csrf = randomBytes(32).toString("base64url"); current.ticketUsedAt = new Date().toISOString(); current.sessionHash = digest(session); current.csrfHash = digest(csrf); current.sessionExpiresAt = new Date(Date.now() + 30 * 60_000).toISOString(); current.updatedAt = current.ticketUsedAt; await writeRecord(config.stateRoot, current);
+    const ticket = typeof value.ticket === "string" ? value.ticket : "";
+    const session = randomBytes(32).toString("base64url"), csrf = randomBytes(32).toString("base64url");
+    await updateRecord(config.stateRoot, id, (current) => {
+     if (current.ticketUsedAt || Date.parse(current.ticketExpiresAt) <= Date.now() || !matchesHash(ticket, current.ticketHash)) throw new Error("This maintenance link expired or was already used. Return to Manas and start again.");
+     current.ticketUsedAt = new Date().toISOString(); current.sessionHash = digest(session); current.csrfHash = digest(csrf); current.sessionExpiresAt = new Date(Date.now() + 30 * 60_000).toISOString();
+    });
     res.setHeader("Set-Cookie", ticketName + "=" + session + "; HttpOnly; SameSite=Strict; Path=/; Max-Age=1800"); json(res, { ok: true, data: { csrf } }); return;
    }
    const cookies = (req.headers.cookie ?? "").split(";").map((item) => item.trim()).filter((item) => item.startsWith(ticketName + "="));
    let current = await readRecord(config.stateRoot, id); const session = cookies.length === 1 ? cookies[0]!.slice(ticketName.length + 1) : "", csrf = String(req.headers["x-manas-csrf"] ?? "");
    if (!current.sessionHash || Date.parse(current.sessionExpiresAt ?? "") <= Date.now() || !matchesHash(session, current.sessionHash) || !matchesHash(csrf, current.csrfHash ?? "")) throw new Error("Maintenance sign-in expired. Return to Manas and open a fresh task link.");
-   if (req.url === "/api/status") { current.updatedAt = new Date().toISOString(); await writeRecord(config.stateRoot, current); json(res, { ok: true, data: publicRecord(current) }); return; }
-   const canStart = current.kind === "service.stop" && current.phase === "complete" && current.result?.restarted !== true || current.kind !== "service.uninstall" && current.phase === "failed" && current.error?.code === "service_restart_failed";
+   if (req.url === "/api/status") { json(res, { ok: true, data: publicRecord(current) }); return; }
+   const canStart = canStartService(current);
    if (req.url === "/api/start" && dependencies.start && canStart) {
     if (starting.has(id)) throw new Error("Manas is already starting from this task page.");
     starting.add(id);
     try {
-     current.phase = "restarting"; current.error = undefined; current.updatedAt = new Date().toISOString(); await writeRecord(config.stateRoot, current);
+     current = await updateRecord(config.stateRoot, id, (record) => {
+      if (!canStartService(record)) throw new Error("Maintenance action is unavailable.");
+      record.phase = "restarting"; record.error = undefined;
+     });
      try {
-      await dependencies.start(); current = await readRecord(config.stateRoot, id); current.result = current.kind === "service.stop" ? { ...(current.result ?? {}), message: "Manas started using its current configuration.", restarted: true } : { ...(current.result ?? {}), restartMessage: "Manas started using its current configuration.", restarted: true }; current.phase = "complete"; current.error = undefined;
+      await timeMaintenance("service.restart.retry", dependencies.start);
+      current = await updateRecord(config.stateRoot, id, (record) => {
+       record.result = record.kind === "service.stop" ? { ...(record.result ?? {}), message: "Manas started using its current configuration.", restarted: true } : { ...(record.result ?? {}), restartMessage: "Manas started using its current configuration.", restarted: true };
+       record.phase = "complete"; record.error = undefined;
+      });
      } catch (error) {
-      current = await readRecord(config.stateRoot, id); current.phase = "failed"; current.error = publicTaskError(serviceRestartFailure(error));
+      current = await updateRecord(config.stateRoot, id, (record) => { record.phase = "failed"; record.error = publicTaskError(serviceRestartFailure(error)); });
      }
-     current.updatedAt = new Date().toISOString(); await writeRecord(config.stateRoot, current); json(res, { ok: true, data: publicRecord(current) }); return;
+     json(res, { ok: true, data: publicRecord(current) }); return;
     } finally { starting.delete(id); }
    }
    if (req.url === "/api/close" && ["complete", "failed"].includes(current.phase)) { json(res, { ok: true, data: { closed: true } }); setTimeout(() => { void close(); }, 50); return; }
@@ -158,7 +195,9 @@ export async function startLocalManagerServer(config: Config, id: string, depend
  server.requestTimeout = 10000; server.headersTimeout = 5000; server.keepAliveTimeout = 3000;
  await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", () => { server.off("error", reject); resolve(); }); });
  const address = server.address(); if (!address || typeof address === "string") throw new Error("maintenance server did not bind a local port");
- origin = "http://127.0.0.1:" + address.port; task.managerOrigin = origin; task.phase = "waiting"; task.updatedAt = new Date().toISOString(); await writeRecord(config.stateRoot, task);
+ origin = "http://127.0.0.1:" + address.port;
+ try { await updateRecord(config.stateRoot, id, (task) => { task.managerOrigin = origin; task.phase = "waiting"; }); }
+ catch (error) { server.close(); throw error; }
  let closePromise: Promise<void> | undefined, closedResolve!: () => void;
  const closed = new Promise<void>((resolve) => { closedResolve = resolve; });
  const close = () => closePromise ??= new Promise<void>((resolve, reject) => server.close((error) => { if (error) reject(error); else resolve(); })).finally(closedResolve);
@@ -171,31 +210,35 @@ async function waitForHandoff(config: Config, id: string) {
  throw new Error("Maintenance handoff was not confirmed.");
 }
 async function waitForServiceStop(callService: LocalManagerDependencies["callService"], config: Config, storePath: string) {
- let unavailable = false;
- for (let i = 0; i < 240; i++) {
-  try { await callService("service.status"); }
-  catch (error) {
-   const code = (error as { code?: string }).code;
-   if (["service_unavailable", "ENOENT", "ECONNREFUSED"].includes(code ?? "")) { unavailable = true; break; }
-   throw error;
-  }
-  await delay(250);
- }
- if (!unavailable) throw new Error("Manas did not stop before the maintenance deadline.");
- for (let i = 0; i < 240; i++) {
-  const releases: Array<() => void> = [];
-  try {
-   releases.push(await acquireStoreOwnership(join(config.stateRoot, "service")));
-   releases.push(await acquireStoreOwnership(storePath));
-   for (const release of releases.reverse()) release();
-   return;
-  } catch (error) {
-   for (const release of releases.reverse()) release();
-   if (!(error instanceof StoreOwnedError)) throw error;
+ await timeMaintenance("service.shutdown", async () => {
+  let unavailable = false;
+  for (let i = 0; i < 240; i++) {
+   try { await callService("service.status"); }
+   catch (error) {
+    const code = (error as { code?: string }).code;
+    if (["service_unavailable", "ENOENT", "ECONNREFUSED"].includes(code ?? "")) { unavailable = true; break; }
+    throw error;
+   }
    await delay(250);
   }
- }
- throw new Error("Manas stopped responding but has not released its operational ownership locks.");
+  if (!unavailable) throw new Error("Manas did not stop before the maintenance deadline.");
+ });
+ await timeMaintenance("service.ownership-release", async () => {
+  for (let i = 0; i < 240; i++) {
+   const releases: Array<() => void> = [];
+   try {
+    releases.push(await acquireStoreOwnership(join(config.stateRoot, "service")));
+    releases.push(await acquireStoreOwnership(storePath));
+    for (const release of releases.reverse()) release();
+    return;
+   } catch (error) {
+    for (const release of releases.reverse()) release();
+    if (!(error instanceof StoreOwnedError)) throw error;
+    await delay(250);
+   }
+  }
+  throw new Error("Manas stopped responding but has not released its operational ownership locks.");
+ });
 }
 async function waitForServiceStart(callService: LocalManagerDependencies["callService"]) {
  for (let i = 0; i < 120; i++) { try { await callService("service.status"); return; } catch { await delay(250); } }
@@ -225,77 +268,85 @@ export async function runLocalManagerTask(config: Config, id: string, dependenci
    if ("activationError" in installed) throw Object.assign(new Error(installed.activationError), { code: "service_activation_failed" });
   } else if (current.serviceState?.wasLoaded) await resumeServiceAfterMaintenance(config, current.serviceState, dependencies.launchctl);
   else await dependencies.startService({ configPath: target.configPath, repositoryRoot: target.repositoryRoot, storePath: target.storePath });
-  await waitForServiceStart(dependencies.callService);
+  await timeMaintenance("service.wait-ready", () => waitForServiceStart(dependencies.callService));
  };
  const server = await startLocalManagerServer(config, id, { reopen: async () => await dependencies.callService("ui.open") as { url: string }, start: startService });
- let task = await readRecord(config.stateRoot, id), serviceState: ServiceMaintenanceState | undefined, result: Record<string, unknown> | undefined, failure: unknown, serviceStopped = false;
  try {
-  await waitForHandoff(config, id); task = await readRecord(config.stateRoot, id);
-  if (task.approved.kind === "service.install") {
-   const preview = await previewServiceInstallation(config, { installedBinary: task.approved.binary, configPath: task.configPath, repositoryRoot: task.repositoryRoot, storePath: task.storePath });
-   if (preview.conflict || preview.fingerprint !== task.approved.fingerprint) throw Object.assign(new Error("The service installation changed after preview. Review a fresh preview before applying it."), { code: "stale_service_preview" });
-  }
-  task.phase = "stopping"; task.updatedAt = new Date().toISOString(); await writeRecord(config.stateRoot, task);
-  serviceState = await pauseServiceForMaintenance(config, dependencies.launchctl);
-  task.serviceState = serviceState; await writeRecord(config.stateRoot, task);
-  if (!serviceState.wasLoaded) { try { await dependencies.callService("service.stop"); } catch { /* the service may close the socket before returning its acknowledgement */ } }
-  await waitForServiceStop(dependencies.callService, config, task.storePath); serviceStopped = true;
-  task = await readRecord(config.stateRoot, id); task.phase = "running"; task.updatedAt = new Date().toISOString(); await writeRecord(config.stateRoot, task);
-  if (task.approved.kind === "backup.create") {
-   const manifest = await createRuntimeBackup(config, { repositoryRoot: task.approved.repositoryRoot, storePath: task.approved.storePath, destination: task.approved.destination });
-   result = { message: "Backup created and verified.", backupId: manifest.id, createdAt: manifest.createdAt, entries: manifest.entries.length, credentialsIncluded: false };
-  } else if (task.approved.kind === "backup.restore") {
-   const restored = await restoreRuntimeBackup({ backupPath: task.approved.backupPath, destination: task.approved.destination });
-   result = { message: "A separate restored installation was created. Reconnect credentials and review paused work before using it.", backupId: restored.backupId, credentialsReconnectionRequired: restored.credentialsReconnectionRequired, clientsReinstallationRequired: restored.clientsReinstallationRequired, jobsRequireReview: restored.jobsRequireReview };
-  } else if (task.approved.kind === "migration.resume") {
-   const receipt = await applyArchiveMigration(config.stateRoot, task.approved.migrationId);
-   result = { message: "Archive copied and verified in a separate Manas brain.", migrationId: receipt.id, status: receipt.status, commit: receipt.commit, files: receipt.files.length, copied: receipt.copied.length };
-  } else if (task.approved.kind === "migration.activate") {
-   const selection = await activateCanonicalArchive(config, task.approved.migrationId, task.approved.expectedCommit, task.approved.acceptShadowDifferences);
-   result = { message: "The verified brain is now active. Manas will reopen on the new knowledge location.", migrationId: selection.migrationId, mode: selection.mode, commit: selection.baseCommit };
-  } else if (task.approved.kind === "migration.rollback") {
-   const current = await loadCanonicalSelection(config);
-   if (!current || current.mode !== "canonical" || current.migrationId !== task.approved.migrationId) throw new Error("The active brain changed after this rollback was prepared.");
-   const selection = await rollbackCanonicalArchive(config);
-   result = { message: "Manas returned to the legacy archive. The canonical brain remains preserved.", migrationId: selection.migrationId, mode: selection.mode };
-  } else if (task.approved.kind === "service.uninstall") {
-   const removed = await uninstallService(config, dependencies.launchctl);
-   result = { message: removed.removed ? "The owned Manas service was removed." : removed.preserved ? "Manas preserved an edited or unowned service configuration." : "No owned Manas service was installed.", removed: removed.removed, preserved: removed.preserved };
-  } else if (task.approved.kind === "service.stop") {
-   result = { message: "Manas has stopped. This task page can start it again when you are ready." };
-  } else if (task.approved.kind === "service.install") {
-   const target = { installedBinary: task.approved.binary, configPath: task.configPath, repositoryRoot: task.repositoryRoot, storePath: task.storePath };
-   const preview = await previewServiceInstallation(config, target);
-   if (preview.conflict || preview.fingerprint !== task.approved.fingerprint) throw Object.assign(new Error("The service installation changed after preview. Review a fresh preview before applying it."), { code: "stale_service_preview" });
-   const installed = await installService(config, target, dependencies.launchctl);
-   if ("activationError" in installed) throw Object.assign(new Error(installed.activationError), { code: "service_activation_failed" });
-   await waitForServiceStart(dependencies.callService);
-   result = { message: "Manas service is installed and running.", installed: true, changed: preview.changed };
-  } else {
-   result = { message: "Manas restarted using its current configuration." };
-  }
- } catch (error) { failure = error; }
- if (failure && serviceStopped && task.kind !== "service.uninstall") {
+  let task = await readRecord(config.stateRoot, id), serviceState: ServiceMaintenanceState | undefined, result: Record<string, unknown> | undefined, failure: unknown, serviceStopped = false;
   try {
-   if (task.kind === "migration.activate" || task.kind === "migration.rollback") await startService();
-   else if (serviceState?.wasLoaded) {
-    try { await resumeServiceAfterMaintenance(config, serviceState, dependencies.launchctl); }
-    catch (error) { if (task.kind !== "service.install") throw error; await dependencies.startService({ configPath: task.configPath, repositoryRoot: task.repositoryRoot, storePath: task.storePath }); }
-   } else await dependencies.startService({ configPath: task.configPath, repositoryRoot: task.repositoryRoot, storePath: task.storePath });
-   await waitForServiceStart(dependencies.callService);
-  } catch (restartError) { failure = serviceRestartFailure(restartError); }
- } else if (!failure && task.kind !== "service.uninstall" && task.kind !== "service.stop" && task.kind !== "service.install") {
+   await waitForHandoff(config, id); task = await readRecord(config.stateRoot, id);
+   if (task.approved.kind === "service.install") {
+    const preview = await previewServiceInstallation(config, { installedBinary: task.approved.binary, configPath: task.configPath, repositoryRoot: task.repositoryRoot, storePath: task.storePath });
+    if (preview.conflict || preview.fingerprint !== task.approved.fingerprint) throw Object.assign(new Error("The service installation changed after preview. Review a fresh preview before applying it."), { code: "stale_service_preview" });
+   }
+   task = await updateRecord(config.stateRoot, id, (record) => { record.phase = "stopping"; });
+   serviceState = await pauseServiceForMaintenance(config, dependencies.launchctl);
+   task = await updateRecord(config.stateRoot, id, (record) => { record.serviceState = serviceState; });
+   if (!serviceState.wasLoaded) { try { await dependencies.callService("service.stop"); } catch { /* the service may close the socket before returning its acknowledgement */ } }
+   await waitForServiceStop(dependencies.callService, config, task.storePath); serviceStopped = true;
+   task = await updateRecord(config.stateRoot, id, (record) => { record.phase = "running"; });
+   if (task.approved.kind === "backup.create") {
+    const approved = task.approved;
+    const manifest = await timeMaintenance("backup.create", () => createRuntimeBackup(config, approved));
+    result = { message: "Backup created and verified.", backupId: manifest.id, createdAt: manifest.createdAt, entries: manifest.entries.length, credentialsIncluded: false };
+   } else if (task.approved.kind === "backup.restore") {
+    const approved = task.approved;
+    const restored = await timeMaintenance("backup.restore", () => restoreRuntimeBackup(approved));
+    result = { message: "A separate restored installation was created. Reconnect credentials and review paused work before using it.", backupId: restored.backupId, credentialsReconnectionRequired: restored.credentialsReconnectionRequired, clientsReinstallationRequired: restored.clientsReinstallationRequired, jobsRequireReview: restored.jobsRequireReview };
+   } else if (task.approved.kind === "migration.resume") {
+    const receipt = await applyArchiveMigration(config.stateRoot, task.approved.migrationId);
+    result = { message: "Archive copied and verified in a separate Manas brain.", migrationId: receipt.id, status: receipt.status, commit: receipt.commit, files: receipt.files.length, copied: receipt.copied.length };
+   } else if (task.approved.kind === "migration.activate") {
+    const selection = await activateCanonicalArchive(config, task.approved.migrationId, task.approved.expectedCommit, task.approved.acceptShadowDifferences);
+    result = { message: "The verified brain is now active. Manas will reopen on the new knowledge location.", migrationId: selection.migrationId, mode: selection.mode, commit: selection.baseCommit };
+   } else if (task.approved.kind === "migration.rollback") {
+    const current = await loadCanonicalSelection(config);
+    if (!current || current.mode !== "canonical" || current.migrationId !== task.approved.migrationId) throw new Error("The active brain changed after this rollback was prepared.");
+    const selection = await rollbackCanonicalArchive(config);
+    result = { message: "Manas returned to the legacy archive. The canonical brain remains preserved.", migrationId: selection.migrationId, mode: selection.mode };
+   } else if (task.approved.kind === "service.uninstall") {
+    const removed = await uninstallService(config, dependencies.launchctl);
+    result = { message: removed.removed ? "The owned Manas service was removed." : removed.preserved ? "Manas preserved an edited or unowned service configuration." : "No owned Manas service was installed.", removed: removed.removed, preserved: removed.preserved };
+   } else if (task.approved.kind === "service.stop") {
+    result = { message: "Manas has stopped. This task page can start it again when you are ready." };
+   } else if (task.approved.kind === "service.install") {
+    const target = { installedBinary: task.approved.binary, configPath: task.configPath, repositoryRoot: task.repositoryRoot, storePath: task.storePath };
+    const preview = await previewServiceInstallation(config, target);
+    if (preview.conflict || preview.fingerprint !== task.approved.fingerprint) throw Object.assign(new Error("The service installation changed after preview. Review a fresh preview before applying it."), { code: "stale_service_preview" });
+    const installed = await installService(config, target, dependencies.launchctl);
+    if ("activationError" in installed) throw Object.assign(new Error(installed.activationError), { code: "service_activation_failed" });
+    await timeMaintenance("service.wait-ready", () => waitForServiceStart(dependencies.callService));
+    result = { message: "Manas service is installed and running.", installed: true, changed: preview.changed };
+   } else {
+    result = { message: "Manas restarted using its current configuration." };
+   }
+  } catch (error) { failure = error; }
+  if (failure && serviceStopped && task.kind !== "service.uninstall") {
+   try {
+    if (task.kind === "migration.activate" || task.kind === "migration.rollback") await timeMaintenance("service.restart", startService);
+    else if (serviceState?.wasLoaded) {
+     try { await resumeServiceAfterMaintenance(config, serviceState, dependencies.launchctl); }
+     catch (error) { if (task.kind !== "service.install") throw error; await dependencies.startService({ configPath: task.configPath, repositoryRoot: task.repositoryRoot, storePath: task.storePath }); }
+    } else await dependencies.startService({ configPath: task.configPath, repositoryRoot: task.repositoryRoot, storePath: task.storePath });
+    await timeMaintenance("service.wait-ready", () => waitForServiceStart(dependencies.callService));
+   } catch (restartError) { failure = serviceRestartFailure(restartError); }
+  } else if (!failure && task.kind !== "service.uninstall" && task.kind !== "service.stop" && task.kind !== "service.install") {
+   try {
+    task = await updateRecord(config.stateRoot, id, (record) => { record.phase = "restarting"; });
+    await timeMaintenance("service.restart", startService);
+   } catch (error) { failure = serviceRestartFailure(error); }
+  }
+  await updateRecord(config.stateRoot, id, (record) => {
+   record.result = result;
+   if (failure) { record.phase = "failed"; record.error = publicTaskError(failure); }
+   else { record.phase = "complete"; record.error = undefined; }
+  });
+  // Clear the expiry timer when the task page closes, allowing the manager to exit.
+  let expiry: ReturnType<typeof setTimeout> | undefined;
   try {
-   task = await readRecord(config.stateRoot, id); task.phase = "restarting"; task.updatedAt = new Date().toISOString(); await writeRecord(config.stateRoot, task);
-   await startService();
-  } catch (error) { failure = serviceRestartFailure(error); }
- }
- task = await readRecord(config.stateRoot, id); task.result = result;
- if (failure) { task.phase = "failed"; task.error = publicTaskError(failure); }
- else { task.phase = "complete"; task.error = undefined; }
- task.updatedAt = new Date().toISOString(); await writeRecord(config.stateRoot, task);
- // Keep a short-lived, task-scoped status page available after the original service restarts.
- await Promise.race([delay(dependencies.keepAliveMs ?? 30 * 60_000), server.closed]); await server.close();
+   await Promise.race([new Promise<void>((resolve) => { expiry = setTimeout(resolve, dependencies.keepAliveMs ?? 30 * 60_000); }), server.closed]);
+  } finally { clearTimeout(expiry); }
+ } finally { await server.close(); }
 }
 export async function waitForLocalManagerOrigin(config: Config, id: string, timeoutMs = 10_000) {
  const until = Date.now() + timeoutMs;

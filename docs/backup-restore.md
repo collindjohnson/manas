@@ -45,3 +45,5 @@ bun scripts/vector-maintenance.ts apply "$backup" "$trialStore" "$firstRestore" 
 The commands assume the copies and restores from the corresponding steps already exist. Trial and comparison open writable, offline copies. Preserve the original backup until recovery is no longer needed. To recover, restore into a new installation and follow the credential and client setup steps above.
 
 The reported payload counts only float values. Relation size includes indexes and other overhead. Measure the whole operational directory separately because transaction logs and other tables can offset savings. Backups consume additional space.
+
+For troubleshooting maintenance timing, start Manas with `MANAS_MAINTENANCE_TIMINGS=1` to emit elapsed milliseconds and completion outcomes for service shutdown, ownership acquisition, backup copying, database restoration, indexing and restart. The timing lines contain fixed stage names and exclude paths, credentials, backup contents and task identities.
