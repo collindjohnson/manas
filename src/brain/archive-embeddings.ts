@@ -64,12 +64,15 @@ export async function indexArchiveEmbeddings(
 ): Promise<{ embedded: number; model: string; dimensions: number }> {
 	if (!Number.isInteger(batchSize) || batchSize < 1) throw new Error("invalid embedding batch size");
 	const model = archiveEmbeddingModelIdentity(provider);
-	const rows = database.prepare(
-		"SELECT c.id, c.text FROM chunks c WHERE NOT EXISTS (SELECT 1 FROM local_chunk_embeddings e WHERE e.chunk_id = c.id AND e.model_fingerprint = ? AND e.dimensions = ?) ORDER BY c.id",
-	).all(model, provider.model.dimensions) as Array<{ id: string; text: string }>;
+	const missing = database.prepare(
+		"SELECT c.id, c.text FROM chunks c WHERE c.id > ? AND NOT EXISTS (SELECT 1 FROM local_chunk_embeddings e WHERE e.chunk_id = c.id AND e.model_fingerprint = ? AND e.dimensions = ?) ORDER BY c.id LIMIT ?",
+	);
+	let cursor = "";
 	let embedded = 0;
-	for (let start = 0; start < rows.length; start += batchSize) {
-		const batch = rows.slice(start, start + batchSize);
+	while (true) {
+  const batch = missing.all(cursor,model,provider.model.dimensions,batchSize) as Array<{id:string;text:string}>;
+  if (!batch.length) break;
+  cursor = batch[batch.length-1]!.id;
 		const vectors = await provider.embed(batch.map((row) => row.text), "document");
 		if (vectors.length !== batch.length) throw new Error("embedding provider returned an invalid batch");
 		const insert = database.prepare(
@@ -126,12 +129,28 @@ export async function searchArchiveEmbeddings(
 		values.push(filters.before);
 	}
 	const rows = database.prepare(
-		`SELECT c.id AS chunk_id, c.text, d.manas_id, d.relative_path, d.title, d.provider, d.project, d.repository, d.workspace, c.role, d.created_at, d.updated_at, e.embedding, e.dimensions FROM local_chunk_embeddings e JOIN chunks c ON c.id = e.chunk_id JOIN documents d ON d.manas_id = c.document_id WHERE ${clauses.join(" AND ")}`,
-	).all(...values) as Array<LocalArchiveRow & { embedding: Uint8Array; dimensions: number }>;
-	return rows
-		.map(({ embedding, dimensions, ...row }) => ({ row, score: cosineSimilarity(queryVector, deserializeVector(embedding, dimensions)) }))
-		.sort((left, right) => archiveSourcePriority(right.row.title, query) - archiveSourcePriority(left.row.title, query) || right.score - left.score || left.row.relative_path.localeCompare(right.row.relative_path) || left.row.chunk_id.localeCompare(right.row.chunk_id))
-		.slice(0, limit);
+		`SELECT c.id AS chunk_id, d.manas_id, d.relative_path, d.title, d.provider, d.project, d.repository, d.workspace, c.role, d.created_at, d.updated_at, e.embedding, e.dimensions FROM local_chunk_embeddings e JOIN chunks c ON c.id = e.chunk_id JOIN documents d ON d.manas_id = c.document_id WHERE ${clauses.join(" AND ")}`,
+	).iterate(...values) as Iterable<Omit<LocalArchiveRow,"text"> & {embedding:Uint8Array;dimensions:number}>;
+ type Hit = {row:Omit<LocalArchiveRow,"text">;score:number;priority:number};
+ const best: Hit[] = [];
+ const compare = (a:Hit,b:Hit) => b.priority-a.priority || b.score-a.score ||
+  a.row.relative_path.localeCompare(b.row.relative_path) || a.row.chunk_id.localeCompare(b.row.chunk_id);
+ for (const {embedding,dimensions,...row} of rows) {
+  const hit = {row, score:cosineSimilarity(queryVector,deserializeVector(embedding,dimensions)), priority:archiveSourcePriority(row.title,query)};
+  let lo=0,hi=best.length;
+  while (lo<hi) {
+   const mid=(lo+hi)>>>1;
+   if (compare(best[mid]!,hit)<=0) lo=mid+1;
+   else hi=mid;
+  }
+  if (lo>=limit) continue;
+  best.splice(lo,0,hit);
+  if (best.length>limit) best.pop();
+ }
+ const text = database.prepare("SELECT text FROM chunks WHERE id=?");
+ return best.map(({row:{chunk_id,...fields},score})=>({
+  row:{chunk_id,text:(text.get(chunk_id) as {text:string}).text,...fields},score
+ }));
 }
 
 export function countArchiveEmbeddings(database: Database, provider: EmbeddingProvider): number {

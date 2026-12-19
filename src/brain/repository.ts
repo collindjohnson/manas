@@ -149,6 +149,8 @@ function metadataPath(...parts: string[]): string {
 function asPath(root: string, value: string, internal = false): string {
 	if (!value || value.includes("\\") || value.startsWith(slash) || (!internal && (value === metadataDirectory || value.startsWith(`${metadataDirectory}${slash}`)))) throw new Error("invalid brain page path");
 	const path = resolve(root, value);
+	const canonicalRelative=relative(root,path).split(sep).join(slash).toLowerCase();
+	if (!internal && (canonicalRelative === "brain index.md" || canonicalRelative.split(slash).includes(".obsidian"))) throw new Error("generated Obsidian paths are excluded from canonical ingestion");
 	if (!path.startsWith(`${root}${sep}`)) throw new Error("brain page path escapes repository");
 	return path;
 }
@@ -231,6 +233,33 @@ async function writeAtomic(
 async function writeManifest(root: string, entries: BrainManifestEntry[], inject?: RepositoryFaultInjector): Promise<void> {
 	const content = [...entries].sort((a, b) => a.path.localeCompare(b.path)).map((entry) => JSON.stringify(entry)).join("\n");
 	await writeAtomic(manifestPath(root), content ? `${content}\n` : "", { tempFileWrite: "manifest-temp-file-write", replacement: "manifest-replacement" }, inject);
+}
+
+// Stream the JSONL manifest so its total size is independent of the execFile buffer.
+async function committedManifest(root: string, commit: string) {
+ const child = Bun.spawn(["git", "-C", root, "show", commit + ":" + metadataPath(manifestName)], {stdout:"pipe",stderr:"ignore"});
+ const pages: BrainManifestEntry[] = [];
+ const decoder = new TextDecoder();
+ let pending = "";
+ const parse = (line:string) => {
+  if (line) pages.push(assertBrainManifestEntry(JSON.parse(line)) as BrainManifestEntry);
+ };
+ try {
+  for await (const chunk of child.stdout) {
+   const text = pending + decoder.decode(chunk,{stream:true});
+   let start = 0;
+   for (let end = text.indexOf("\n"); end >= 0; end = text.indexOf("\n",start)) {
+    parse(text.slice(start,end));
+    start = end + 1;
+   }
+   pending = text.slice(start);
+  }
+  parse(pending + decoder.decode());
+  if (await child.exited !== 0) throw new Error("Unable to read committed brain manifest");
+  return pages;
+ } finally {
+  if (child.exitCode === null) child.kill();
+ }
 }
 
 export class BrainRepository implements AuthoritativeBrainRepository {
@@ -373,14 +402,14 @@ export class BrainRepository implements AuthoritativeBrainRepository {
 
 	async snapshot(ref = "HEAD"): Promise<BrainSnapshot> {
 		const commit = await git(this.root, ["rev-parse", ref]);
-		const [identityText, manifestText, settingsText] = await Promise.all([
+		const [identityText, pages, settingsText] = await Promise.all([
 			git(this.root, ["show", `${commit}:${metadataPath(identityName)}`]),
-			git(this.root, ["show", `${commit}:${metadataPath(manifestName)}`]),
+			committedManifest(this.root, commit),
 			git(this.root, ["show", `${commit}:${metadataPath(settingsName)}`]),
 		]);
 		const identity = assertBrainIdentity(JSON.parse(identityText));
 		const settings = assertBrainSettings(JSON.parse(settingsText)) as BrainSettings;
-		return { ...identity, commit, pages: manifestText.split("\n").filter(Boolean).map((line) => assertBrainManifestEntry(JSON.parse(line)) as BrainManifestEntry), settings };
+		return { ...identity, commit, pages, settings };
 	}
 
 	async readPage(snapshot: BrainSnapshot, id: string): Promise<BrainPage> {
@@ -588,7 +617,8 @@ export class BrainRepository implements AuthoritativeBrainRepository {
 			const files: Array<{ path: string; hash: string }> = [];
 			const visit = async (directory: string): Promise<void> => {
 				for (const item of await readdir(directory, { withFileTypes: true })) {
-					if (item.name === metadataDirectory || item.name === ".git") continue;
+					if (item.name === metadataDirectory || item.name === ".git" || item.name === ".obsidian") continue;
+					if (directory === this.root && item.name.toLowerCase() === "brain index.md") continue;
 					const path = join(directory, item.name);
 					if (item.isSymbolicLink()) continue;
 					if (item.isDirectory()) { await visit(path); continue; }

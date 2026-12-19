@@ -59,7 +59,7 @@ export function createAuditQuarantineSink(store: { query<T extends Record<string
 }
 
 type Repository = {
-	listPages(includeDeleted?: boolean): Promise<Array<{ path: string; revision: string; source?: SourceRecord }>>;
+	listPages(includeDeleted?: boolean): Promise<Array<{ path: string; revision: string; stale?: boolean; source?: SourceRecord }>>;
 	getPage(path: string): Promise<{ content: string } | undefined>;
 	putPage(path: string, content: string, expectedRevision?: string, source?: SourceRecord): Promise<unknown>;
 	movePage?(from: string, to: string, expectedRevision: string): Promise<unknown>;
@@ -86,7 +86,13 @@ function sameSource(left: SourceRecord | undefined, right: SourceRecord): boolea
  return canonical(comparison(left)) === canonical(comparison(right));
 }
 
-export async function syncSource(adapter: SourceAdapter, repository: Repository, checkpoints?: SourceCheckpointStore, quarantine?: SourceQuarantineSink, lifecycle?: IngestionRunLifecycle): Promise<{ created: number; updated: number; stale: number; quarantined: number }> {
+/** Apply exactly the durable page, without treating omissions as removals. */
+export async function applyJournalPage(repository:Repository,id:string,documents:NormalizedDocument[],describe?:SourceAdapter["describe"],beforeWrite?:()=>Promise<void>){
+ conformanceModule.assertNormalizedDocuments(id,documents);
+ return syncSource({id,describe,async *scan(){yield* documents}},repository,undefined,undefined,undefined,beforeWrite);
+}
+
+export async function syncSource(adapter: SourceAdapter, repository: Repository, checkpoints?: SourceCheckpointStore, quarantine?: SourceQuarantineSink, lifecycle?: IngestionRunLifecycle, beforeWrite?:()=>Promise<void>): Promise<{ created: number; updated: number; stale: number; quarantined: number }> {
 	if (!adapter.list && !adapter.scan) throw new Error("source adapter must provide list or scan");
 	if (adapter.describe) {
 		const descriptor = adapter.describe();
@@ -123,12 +129,22 @@ export async function syncSource(adapter: SourceAdapter, repository: Repository,
 		}
 	}
 	for (const document of documents) {
+		await beforeWrite?.();
 		const existing = entries.find((entry) => entry.source?.type === adapter.id && entry.source.externalId === document.externalId);
 		if (document.deleted) {
 			stale += await repository.markStaleBySource(adapter.id, document.externalId);
 			continue;
 		}
 		const source = { type: adapter.id, externalId: document.externalId, provenance: document.provenance, externalRevision: document.externalRevision, contentHash: document.contentHash, extractionMetadata: document.extractionMetadata, updatedAt: document.updatedAt, visibilityLabels: document.visibilityLabels, managedSections: document.managedSections };
+		// A provider replay must not erase labels generated for the same managed text.
+		const labels = existing?.source?.provenance?.metadata;
+		if (adapter.id.startsWith("integration:") && labels?.labelingStatus === "complete" && labels.labelingSourceHash === document.contentHash) {
+			const metadata = { ...source.provenance.metadata };
+			for (const name of ["topics","businessLabels","labelingModel","labelingIdentity","labelingSourceHash","labelingStatus","labelingReasoningEffort"]) {
+				if (typeof labels[name] === "string") metadata[name] = labels[name];
+			}
+			source.provenance = { ...source.provenance, metadata };
+		}
 		if (!existing) {
 			await repository.putPage(document.suggestedPath, renderManagedDocument(document.content), undefined, source);
 			created += 1;
@@ -144,7 +160,7 @@ export async function syncSource(adapter: SourceAdapter, repository: Repository,
 		const current = await repository.getPage(currentPath);
 		if (!current) throw new Error("source manifest page is unavailable");
 		const content = renderManagedDocument(document.content, current.content);
-		if (content === current.content && sameSource(existing.source, source)) {
+		if (!existing.stale && content === current.content && sameSource(existing.source, source)) {
 			if (moved) updated += 1;
 			continue;
 		}

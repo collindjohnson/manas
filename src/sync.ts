@@ -9,6 +9,7 @@ import type {
 } from "./model";
 import {
 	applyArchiveChanges,
+	archiveScanCurrent,
 	ensureArchiveRoot,
 	planArchiveChanges,
 	scanArchive,
@@ -227,9 +228,18 @@ export async function runSync(
 		};
 		if (!options.dryRun) {
 			await applyArchiveChanges(config.archiveRoot, changes, false);
-			const after = await scanArchive(config.archiveRoot);
+			let after = await scanArchive(config.archiveRoot, true);
 			await regenerateIndexes(config.archiveRoot, after);
-			const verification = await verifyArchive(config.archiveRoot);
+			const verifyCurrent = async () => {
+    for (let attempt = 0; attempt < 3; attempt++) {
+     const result = await verifyArchive(config.archiveRoot, after);
+     if (await archiveScanCurrent(config.archiveRoot, after)) return result;
+     after = await scanArchive(config.archiveRoot, true);
+     await regenerateIndexes(config.archiveRoot, after);
+    }
+    throw new Error("Archive changed repeatedly while verifying. Retry sync.");
+   };
+   const verification = await verifyCurrent();
 			if (!verification.ok) {
 				failures.push({
 					provider: "index",
@@ -238,7 +248,15 @@ export async function runSync(
 				report.totals.failures = failures.length;
 			} else if (config.brain) {
 				try {
-					const indexed = await indexArchive(config);
+					const indexed = await indexArchive(config, false, async () => {
+       if (!await archiveScanCurrent(config.archiveRoot, after)) {
+        after = await scanArchive(config.archiveRoot, true);
+        await regenerateIndexes(config.archiveRoot, after);
+        const checked = await verifyCurrent();
+        if (!checked.ok) throw new Error(checked.errors.join("; "));
+       }
+       return after;
+      });
 					for (const message of indexed.deferred)
 						warnings.push({ provider: "index", message });
 					report.totals.warnings = warnings.length;
@@ -282,13 +300,30 @@ async function runCanonicalSync(config: Config, options: SyncOptions): Promise<S
   const providers = new Map<string, SyncTotals>();
   for (const result of discovered.results) providers.set(result.provider, { ...zeroTotals(), scanned: result.scanned });
   const changes: SyncResult["changes"] = [];
-  for (const conversation of conversations) {
+  const { conversationBatches } = await import("./brain/conversation-ingestion");
+  for (const group of conversationBatches(conversations)) {
+   let outcomes: import("./brain/conversation-ingestion").BatchOutcome[] = [];
+   for (const [index,conversation] of group.entries()) {
    const totals = providers.get(conversation.provider) ?? zeroTotals();
    if (options.conversations) totals.scanned += 1;
    totals.redacted += conversation.redactions;
    providers.set(conversation.provider, totals);
    try {
-    const result = await execute("sources.conversation.ingest", { conversation, dryRun: options.dryRun ?? false }) as import("./brain/conversation-ingestion").ConversationIngestionResult;
+    if (!outcomes.length) {
+     const rest = group.slice(index);
+     if (!options.dryRun && rest.length > 1) {
+      try {
+       outcomes = await execute("sources.conversation.batch", { conversations: rest }) as typeof outcomes;
+      } catch (error) {
+       // Older local services only support the individual operation.
+       if (!/unknown operation|operation not found|not registered/i.test(String(error))) throw error;
+      }
+     }
+     if (!outcomes.length) outcomes.push({result:await execute("sources.conversation.ingest", {conversation, dryRun:options.dryRun ?? false}) as import("./brain/conversation-ingestion").ConversationIngestionResult});
+    }
+    const outcome = outcomes.shift()!;
+    if ("error" in outcome) throw new Error(outcome.error);
+    const result = outcome.result;
     const kind = result.replayed ? "skip" : result.action;
     totals[kind === "create" ? "created" : kind === "update" ? "updated" : "skipped"] += 1;
     changes.push({ kind, provider: conversation.provider, sourceId: conversation.sourceId, id: result.documentId, relativePath: result.path });
@@ -297,6 +332,7 @@ async function runCanonicalSync(config: Config, options: SyncOptions): Promise<S
     totals.failures += 1;
     failures.push({ provider: conversation.provider, sourcePath: conversation.sourcePath, message: error instanceof Error ? error.message : "canonical conversation ingestion failed" });
    }
+  }
   }
   const totals = zeroTotals();
   for (const value of providers.values()) addTotals(totals, value);

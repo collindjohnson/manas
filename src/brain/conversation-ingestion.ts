@@ -5,7 +5,9 @@ import { transcriptBody, uuidv5 } from "../utils";
 import type { BrainRepository, BrainSourceRecord } from "./repository";
 import type { BrainStore } from "./store";
 import type { OperationContext } from "./operation-registry";
-import { indexBrainRepository } from "./pglite-indexer";
+import { indexBrainRepositoryIncremental } from "./pglite-indexer";
+import { queuePostIngestionWork } from "./post-ingestion";
+import type { GenerationProvider } from "./providers";
 
 const start = "<!-- manas:conversation:start -->";
 const end = "<!-- manas:conversation:end -->";
@@ -47,6 +49,16 @@ async function legacyIdentities(repository: BrainRepository, snapshot: Awaited<R
  } finally { release(); if (legacyIdentityBuilds.get(repository) === pending) legacyIdentityBuilds.delete(repository); }
 }
 
+function updateManagedMetadata(header: string, renderedHeader: string): string {
+ const fields = new Map<string, string>();
+ for (const line of renderedHeader.split("\n").slice(1, -1)) { const colon = line.indexOf(":"); if (colon > 0) fields.set(line.slice(0, colon), line); }
+ const managed = new Set(["title", "project", "repository", "repository_url", "repo_key", "workspace_path", "source_id", "source_path", "source_url", "source_surface", "connection_id", "created_at", "updated_at", "original_created_at", "original_updated_at", "redactions", "sync_fingerprint"]);
+ const lines = header.split("\n"), seen = new Set<string>();
+ for (let i = 1; i < lines.length - 1; i++) { const colon = lines[i]!.indexOf(":"); const name = colon > 0 ? lines[i]!.slice(0, colon) : ""; if (managed.has(name) && fields.has(name)) { lines[i] = fields.get(name)!; seen.add(name); } }
+ const missing = [...managed].filter((name) => fields.has(name) && !seen.has(name)).map((name) => fields.get(name)!);
+ lines.splice(lines.length - 1, 0, ...missing);
+ return lines.join("\n");
+}
 function failure(code: string, message: string, suggestedFix: string, retryable = false): Error {
  return Object.assign(new Error(message), { code, retryable, suggestedFix });
 }
@@ -55,7 +67,8 @@ function conversationInput(value: unknown): Conversation {
  const record = value as Record<string, unknown>;
  if (!["claude_code", "codex", "pi", "cursor", "grok", "chatgpt", "claude"].includes(String(record.provider))) throw failure("invalid_conversation", "Conversation provider is unsupported.", "Use a supported provider.");
  for (const field of ["sourceId", "sourcePath", "title", "fingerprint"]) if (typeof record[field] !== "string" || !(record[field] as string).trim() || (record[field] as string).length > 16384) throw failure("invalid_conversation", "Conversation identity or metadata is invalid.", "Check the session adapter output.");
- for (const field of ["createdAt", "updatedAt", "workspacePath", "project", "repository", "repositoryUrl", "repoKey"]) if (record[field] !== undefined && (typeof record[field] !== "string" || (record[field] as string).length > 16384)) throw failure("invalid_conversation", "Conversation metadata is invalid.", "Check the session adapter output.");
+ for (const field of ["createdAt", "updatedAt", "workspacePath", "project", "repository", "repositoryUrl", "repoKey", "webSourceUrl", "sourceSurface", "connectionId"]) if (record[field] !== undefined && (typeof record[field] !== "string" || (record[field] as string).length > 16384)) throw failure("invalid_conversation", "Conversation metadata is invalid.", "Check the session adapter output.");
+ if (record.webSourceUrl !== undefined) { try { const url = new URL(record.webSourceUrl as string); if (!["https:", "http:"].includes(url.protocol)) throw new Error(); } catch { throw failure("invalid_conversation", "Conversation source URL is invalid.", "Check the session adapter output."); } }
  if (!Number.isInteger(record.redactions) || Number(record.redactions) < 0 || !Array.isArray(record.messages) || record.messages.length > 100000) throw failure("invalid_conversation", "Conversation messages are invalid.", "Check the session adapter output.");
  const messages = record.messages.map((message) => {
   if (!message || typeof message !== "object" || Array.isArray(message)) throw failure("invalid_conversation", "Conversation message is invalid.", "Check the session adapter output.");
@@ -63,12 +76,38 @@ function conversationInput(value: unknown): Conversation {
   if (!["user", "assistant"].includes(String(item.role)) || typeof item.text !== "string" || item.text.includes(start) || item.text.includes(end) || item.timestamp !== undefined && typeof item.timestamp !== "string") throw failure("invalid_conversation", "Conversation message or reserved marker is invalid.", "Check the session adapter output.");
   return { role: item.role as "user" | "assistant", text: item.text, ...(item.timestamp !== undefined ? { timestamp: item.timestamp as string } : {}) };
  });
- const result = Object.fromEntries(["provider", "sourceId", "sourcePath", "title", "fingerprint", "redactions", "createdAt", "updatedAt", "workspacePath", "project", "repository", "repositoryUrl", "repoKey"].filter((key) => record[key] !== undefined).map((key) => [key, record[key]]));
+ const result = Object.fromEntries(["provider", "sourceId", "sourcePath", "title", "fingerprint", "redactions", "createdAt", "updatedAt", "workspacePath", "project", "repository", "repositoryUrl", "repoKey", "webSourceUrl", "sourceSurface", "connectionId"].filter((key) => record[key] !== undefined).map((key) => [key, record[key]]));
  return { ...result, messages } as unknown as Conversation;
 }
 type Intent = { version: 1; inputHash: string; documentId: string; path: string; expectedRevision?: string; previousIngestionHash?: string; expectedHead: string; action: "create" | "update" | "skip" };
 export type ConversationIngestionResult = { action: "create" | "update" | "skip"; documentId: string; path: string; replayed: boolean; preservedLegacyContent: boolean; commit: string };
-async function ingestConversationAttempt(dependencies: { repository: BrainRepository; store: BrainStore }, context: OperationContext, input: { conversation: unknown; dryRun?: boolean }): Promise<ConversationIngestionResult> {
+type IngestionDependencies = { repository: BrainRepository; store: BrainStore; embeddingProvider?: { model: { id: string; fingerprint?: string } }; generationProvider?: Pick<GenerationProvider, "generate"> & { id?: string; fingerprint?: string } };
+type Pending = {
+ intent: Intent;
+ runId: string;
+ brainId: string;
+ result: ConversationIngestionResult;
+ document: Parameters<typeof queuePostIngestionWork>[0]["documents"][number];
+};
+export type BatchOutcome = { result: ConversationIngestionResult } | { error: string };
+
+export function* conversationBatches(conversations: Conversation[]) {
+ let group: Conversation[] = [], bytes = 0;
+ for (const conversation of conversations) {
+  const size = Buffer.byteLength(JSON.stringify(conversation)) + 1;
+  // Leave room for the local service envelope. Validate each item independently.
+  if (group.length && (group.length === 10 || bytes + size > 6 * 1024 * 1024)) {
+   yield group;
+   group = [];
+   bytes = 0;
+  }
+  group.push(conversation);
+  bytes += size;
+ }
+ if (group.length) yield group;
+}
+
+async function ingestConversationAttempt(dependencies: IngestionDependencies, context: OperationContext, input: { conversation: unknown; dryRun?: boolean }, pending: Pending[]): Promise<ConversationIngestionResult> {
  if (context.scope !== "admin" || context.allowedAccessLabels !== undefined) throw failure("owner_access_required", "Session ingestion requires unrestricted owner administration.", "Run sync or import as the local owner.");
  context.signal?.throwIfAborted();
  const conversation = conversationInput(input.conversation);
@@ -113,7 +152,11 @@ async function ingestConversationAttempt(dependencies: { repository: BrainReposi
   const first = current.content.indexOf(start), last = current.content.indexOf(end);
   if (existing?.source?.type === sourceType) {
    if (first < 0 || last < first || current.content.indexOf(start, first + start.length) >= 0 || current.content.indexOf(end, last + end.length) >= 0 || hash(current.content.slice(first + start.length, last).trim()) !== existing.source.contentHash) throw failure("conversation_user_edit_conflict", "The managed transcript was edited; ingestion preserved the current file.", "Move personal edits into Notes, restore the managed transcript, and rescan.");
-   content = current.content.slice(0, first) + start + "\n" + body + "\n" + end + current.content.slice(last + end.length);
+   const freshHeader = parseFrontmatter(rendered.content)!.header;
+   const currentHeader = parsed?.header;
+   if (!currentHeader) throw failure("conversation_identity_conflict", "The managed conversation has malformed frontmatter.", "Repair its frontmatter before syncing.");
+   const header = updateManagedMetadata(currentHeader, freshHeader);
+   content = header + current.content.slice(currentHeader.length, first) + start + "\n" + body + "\n" + end + current.content.slice(last + end.length);
   } else {
    if (!parsed) throw failure("conversation_identity_conflict", "The migrated transcript has malformed frontmatter.", "Repair its frontmatter before syncing.");
    content = parsed.header + "\n\n" + start + "\n" + body + "\n" + end + "\n\n## Preserved pre-migration content\n\n" + parsed.body;
@@ -136,26 +179,93 @@ async function ingestConversationAttempt(dependencies: { repository: BrainReposi
   offset += message.role.length + 2 + message.text.length + 2;
  }
  const userTurnMap = JSON.stringify({ version: 1, transcriptHash: hash(body), turns });
- const source: BrainSourceRecord = { type: sourceType, externalId: sourceId, contentHash: hash(body.trim()), externalRevision: conversation.updatedAt, updatedAt: conversation.updatedAt, visibilityLabels: existing?.accessLabels, provenance: { sourceType: "conversation:" + conversation.provider, sourcePath: conversation.sourcePath, retrievedAt: new Date().toISOString(), metadata: Object.fromEntries(Object.entries({ provider: conversation.provider, title: conversation.title, createdAt: conversation.createdAt, updatedAt: conversation.updatedAt, project: conversation.project, repository: conversation.repository }).filter((entry): entry is [string, string] => entry[1] !== undefined)) }, extractionMetadata: { ingestionHash: inputHash, runId, userTurnMap } };
+ const sourceContentHash = hash(body.trim());
+ // Keep descriptive labels aligned with the retained Markdown properties while
+ // the new source revision waits for classification. Their old provenance must
+ // never claim that the changed transcript has already been labeled.
+ const previousMetadata=existing?.source?.provenance?.metadata??{};
+ const retainedLabels=Object.fromEntries(Object.entries(previousMetadata).filter(([key])=>["topics","businessLabels","labelingModel","labelingReasoningEffort","labelingIdentity","labelingSourceHash","labelingStatus"].includes(key)));
+ if(retainedLabels.labelingStatus==="complete"&&existing?.source?.contentHash!==sourceContentHash)retainedLabels.labelingStatus="pending";
+ const source: BrainSourceRecord = { type: sourceType, externalId: sourceId, contentHash: sourceContentHash, externalRevision: conversation.updatedAt, updatedAt: conversation.updatedAt, visibilityLabels: existing?.accessLabels, provenance: { sourceType: "conversation:" + conversation.provider, sourcePath: conversation.sourcePath, retrievedAt: new Date().toISOString(), metadata: Object.fromEntries(Object.entries({ ...retainedLabels, provider: conversation.provider, title: conversation.title, createdAt: conversation.createdAt, updatedAt: conversation.updatedAt, project: conversation.project, repository: conversation.repository, sourceUrl: conversation.webSourceUrl, sourceSurface: conversation.sourceSurface, connectionId: conversation.connectionId }).filter((entry): entry is [string, string] => entry[1] !== undefined)) }, extractionMetadata: { ingestionHash: inputHash, runId, userTurnMap } };
+ let commit = snapshot.commit;
  if (!alreadyCurrent && !applied) {
-  try { await repository.putPage(intent.path, content, existing?.revision, source, snapshot.commit, existing ? undefined : stableId); }
+  try { commit = (await repository.putPage(intent.path, content, existing?.revision, source, snapshot.commit, existing ? undefined : stableId)).commit; }
   catch (error) {
    if (error instanceof Error && /stale brain (page revision|repository head)/.test(error.message)) throw failure("conversation_revision_conflict", "The brain changed during ingestion.", "Retry sync against the current canonical brain.", true);
    throw error;
   }
  }
  context.signal?.throwIfAborted();
- // A crash after Git commit is recoverable from the source ingestion hash. Never
- // advance the durable receipt until the projection has caught up with Git.
- await indexBrainRepository(store, repository);
- const result: ConversationIngestionResult = { action: intent.action, documentId: intent.documentId, path: intent.path, replayed: Boolean(rows[0]), preservedLegacyContent, commit: (await repository.head())! };
- await store.query("UPDATE brain_ingestion_runs SET status = 'complete', checkpoint = $2::jsonb, completed_at = now() WHERE id = $1 AND tenant_id = 'local' AND brain_id = $3", [runId, JSON.stringify({ ...intent, result }), snapshot.brainId]);
+ const result = { action: intent.action, documentId: intent.documentId, path: intent.path, replayed: Boolean(rows[0]), preservedLegacyContent, commit };
+ pending.push({ intent, result, runId, brainId: snapshot.brainId, document: {documentId:intent.documentId,properties:{source:conversation.provider,contentType:"transcript",...(conversation.project?{project:conversation.project}:{}),...(conversation.webSourceUrl?{sourceUrl:conversation.webSourceUrl}:{})}} });
  return result;
 }
 
+async function finishGroup(deps: IngestionDependencies, context: OperationContext, pending: Pending[]) {
+ if (!pending.length) return;
+ context.signal?.throwIfAborted();
+ const { store, repository } = deps;
+ await queuePostIngestionWork({...deps, documents: pending.map(item => item.document)});
+ // The worker may itself be importing. Never wait on the worker queue here.
+ const projected = await indexBrainRepositoryIncremental(store,repository);
+ context.signal?.throwIfAborted();
+ const snapshot = await repository.snapshot(projected.commit);
+ const pages = new Map(snapshot.pages.map(page => [page.id, page]));
+ await store.transaction(async tx => {
+  for (const {runId,brainId,intent,result} of pending) {
+   const entry = pages.get(result.documentId);
+   if (snapshot.brainId !== brainId || !entry || entry.deleted ||
+       (entry.source?.type === sourceType && entry.source.extractionMetadata?.ingestionHash !== intent.inputHash)) {
+    throw failure("conversation_revision_conflict","A saved conversation changed before indexing.","Retry the sync.",true);
+   }
+   await tx.query("UPDATE brain_ingestion_runs SET status = 'complete', checkpoint = $2::jsonb, completed_at = now() WHERE id = $1 AND tenant_id = 'local' AND brain_id = $3 AND status = 'running'", [runId, JSON.stringify({ ...intent, result }), brainId]);
+  }
+ });
+}
+
+export async function ingestConversation(deps: IngestionDependencies, context: OperationContext, input: { conversation: unknown; dryRun?: boolean }) {
+ const pending: Pending[] = [];
+ const result = await stageConversation(deps,context,input,pending);
+ await finishGroup(deps,context,pending);
+ return result;
+}
+
+export async function ingestConversationBatch(deps: IngestionDependencies, context: OperationContext, conversations: unknown[], stopOnError = false): Promise<BatchOutcome[]> {
+ if (!Array.isArray(conversations) || !conversations.length || conversations.length > 10) throw new Error("Invalid conversation batch size");
+ const results: BatchOutcome[] = [];
+ const pending: Pending[] = [];
+ const started = performance.now();
+ for (const conversation of conversations) {
+  context.signal?.throwIfAborted();
+  try {
+   results.push({result: await stageConversation(deps,context,{conversation},pending)});
+  } catch (error) {
+   context.signal?.throwIfAborted();
+   if (stopOnError) {
+    await finishGroup(deps,context,pending);
+    throw error;
+   }
+   results.push({error:error instanceof Error ? error.message : "Conversation import failed"});
+  }
+  // Return a prefix to the client before the service deadline. It will submit the remainder.
+  if (!stopOnError && performance.now() - started > 60_000) break;
+ }
+ try {
+  await finishGroup(deps,context,pending);
+ } catch (error) {
+  context.signal?.throwIfAborted();
+  if (stopOnError) throw error;
+  const staged = new Set(pending.map(item => item.result));
+  return results.map(item => "result" in item && staged.has(item.result)
+   ? {error: "Saved in Git, indexing pending. Retry sync. " + (error instanceof Error ? error.message : "")}
+   : item);
+ }
+ return results;
+}
+
 /** Persist a bounded, deduplicated failure receipt without storing transcript payloads. */
-export async function ingestConversation(dependencies: { repository: BrainRepository; store: BrainStore }, context: OperationContext, input: { conversation: unknown; dryRun?: boolean }): Promise<ConversationIngestionResult> {
- try { return await ingestConversationAttempt(dependencies, context, input); }
+async function stageConversation(dependencies: IngestionDependencies, context: OperationContext, input: { conversation: unknown; dryRun?: boolean }, pending: Pending[]): Promise<ConversationIngestionResult> {
+ try { return await ingestConversationAttempt(dependencies, context, input,pending); }
  catch (error) {
   if (!input.dryRun && context.scope === "admin" && context.allowedAccessLabels === undefined && (!context.tenantId || context.tenantId === "local")) {
    try {

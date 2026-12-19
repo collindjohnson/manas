@@ -28,6 +28,10 @@ describe("ordered database migrations", () => {
 		expect(await first.query("SELECT version, name, checksum FROM brain_migration_history")).toContainEqual(expect.objectContaining({ version: 22, name: "durable-skill-feedback" }));
 		expect(await first.query("SELECT version, name, checksum FROM brain_migration_history")).toContainEqual(expect.objectContaining({ version: 23, name: "durable-admin-action-receipts" }));
 		expect(await first.query("SELECT version, name, checksum FROM brain_migration_history")).toContainEqual(expect.objectContaining({ version: 24, name: "single-owner-scheduler-leases" }));
+		expect(await first.query("SELECT version, name, checksum FROM brain_migration_history")).toContainEqual(expect.objectContaining({ version: 35, name: "local-control-plane-tenant" }));
+		expect(await first.query("SELECT id,name FROM brain_tenants WHERE id='local'")).toEqual([{ id: "local", name: "Local" }]);
+		expect(await first.query("SELECT version,name FROM brain_migration_history WHERE version=36")).toEqual([{version:36,name:"business-label-cache"}]);
+		await first.query("SELECT business_labels FROM brain_topic_label_cache LIMIT 1");
 		const firstHistory = await first.query("SELECT version, checksum FROM brain_migration_history");
 		await first.close();
 		const reopened = await openPgliteBrainStore(directory);

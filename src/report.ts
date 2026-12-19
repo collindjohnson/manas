@@ -91,10 +91,10 @@ async function checkIndexLinks(root: string, errors: string[]): Promise<void> {
   await visit(root);
 }
 
-export async function verifyArchive(root: string): Promise<VerificationResult> {
+export async function verifyArchive(root: string, provided?: import("./archive").ArchiveScan): Promise<VerificationResult> {
   const errors: string[] = [];
   const warnings: string[] = [];
-  const scan = await scanArchive(root);
+  const scan = provided ?? await scanArchive(root);
   errors.push(...scan.warnings);
   const ids = new Set<string>();
   for (const document of scan.documents) {

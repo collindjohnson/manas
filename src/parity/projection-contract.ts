@@ -99,7 +99,9 @@ export async function runProjectionMutationContract(store: Store, repository: Mu
 	const movedChunks = await store.query<{ id: string }>("SELECT id FROM brain_chunks WHERE document_id = $1 ORDER BY ordinal", [target.id]);
 	if (JSON.stringify(movedChunks) !== JSON.stringify(createdChunks)) throw new Error("projection mutation contract changed chunk IDs during move");
 	if ((await store.query("SELECT id FROM brain_facts WHERE document_id = $1", [target.id])).length || (await store.query("SELECT id FROM brain_claims WHERE document_id = $1", [target.id])).length) throw new Error("projection mutation contract retained stale fact or claim evidence");
-	if ((await store.query("SELECT chunk_id FROM brain_chunk_embeddings WHERE chunk_id = $1", [createdChunks[0]!.id])).length) throw new Error("projection mutation contract retained stale embeddings");
+	// Moving a document does not change its text or the embedding model.
+	const preserved = await store.query("SELECT chunk_id FROM brain_chunk_embeddings WHERE chunk_id=$1 AND tenant_id=$2 AND brain_id=$3 AND model_fingerprint=$4 AND embedding='[1,0]'::vector", [createdChunks[0]!.id, createdSnapshot.tenantId ?? "local", createdSnapshot.brainId, embeddingProvider.model.id]);
+	if (preserved.length !== 1) throw new Error("projection mutation contract lost the unchanged vector during move");
 
 	const labeled = await repository.setPageAccessLabels(moved.path, ["private"], moved.revision, movedRun.commit);
 	const metadataRun = await indexBrainRepositoryIncremental(store, repository, { fromCommit: movedRun.commit });
@@ -110,6 +112,7 @@ export async function runProjectionMutationContract(store: Store, repository: Mu
 	const deleted = await repository.deletePage(labeled.path, labeled.revision, metadataRun.commit);
 	const deletedRun = await indexBrainRepositoryIncremental(store, repository, { fromCommit: metadataRun.commit });
 	if (!deletedRun.delta?.deleted.includes(target.id)) throw new Error("projection mutation contract did not record tombstone");
+	if ((await store.query("SELECT chunk_id FROM brain_chunk_embeddings WHERE chunk_id = $1", [createdChunks[0]!.id])).length) throw new Error("projection mutation contract retained stale embeddings");
 	const deletedDocument = await store.query<{ deleted_at: string | null }>("SELECT deleted_at FROM brain_documents WHERE id = $1", [target.id]);
 	if (!deletedDocument[0]?.deleted_at) throw new Error("projection mutation contract did not persist tombstone");
 	if ((await store.query("SELECT id FROM brain_graph_edges WHERE from_node_id = $1 OR to_node_id = $1", [`document:${target.id}`])).length) throw new Error("projection mutation contract retained deleted graph edges");

@@ -14,7 +14,7 @@ export class AnswerAccessError extends Error {
  readonly suggestedFix = "Use a current authorized answer or refresh its pinned question.";
  constructor() { super("Answer or pinned question is unavailable."); }
 }
-type Dependencies = { store: BrainStore; repository: BrainRepository; provider?: { generate(prompt: string): Promise<string> }; check?: () => Promise<void>; searchOptions?: Pick<HybridProjectionSearchOptions, "embeddingProvider" | "rerankerProvider"> };
+type Dependencies = { store: BrainStore; repository: BrainRepository; provider?: { generate(prompt: string): Promise<string> }; check?: () => Promise<void>; progress?: (phase: string) => Promise<void>; searchOptions?: Pick<HybridProjectionSearchOptions, "embeddingProvider" | "rerankerProvider"> };
 type Answer = Awaited<ReturnType<typeof generateGroundedAnswer>>;
 type Receipt = { answerId: string; question: string; result: Answer; createdAt: string; pinId?: string; pinRevision?: string };
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
@@ -55,7 +55,9 @@ async function answerEvidence(dependencies: Dependencies, context: OperationCont
 export async function createAnswer(dependencies: Dependencies, context: OperationContext, question: string, pin?: { id: string; revision: string }, stableAnswerId?: string) {
  if (!question.trim() || question.length > 2000) throw new Error("question must contain 1 to 2000 characters");
  const scoped = await scope(dependencies.repository, context);
+ await dependencies.progress?.("Finding current sources");
  const results = await answerEvidence(dependencies, context, question, scoped);
+ await dependencies.progress?.("Writing a cited answer");
  const evidence = results.map((result) => ({ text: result.verifiedText, citation: { ...result.citation, projectedCommit: result.citation.commit } }));
  let result = await generateGroundedAnswer({ question, evidence, provider: dependencies.provider, verify: async (item) => {
   if (!await validEvidence(dependencies.repository, context, [item.citation])) throw new Error("evidence changed during generation");
@@ -82,6 +84,21 @@ export async function getAnswer(dependencies: Dependencies, context: OperationCo
  if (!fresh) return { answerId, freshness: "stale" as const, reason: "evidence_changed_expired_or_inaccessible" };
  return { answerId, question: receipt.question, createdAt: receipt.createdAt, freshness: "current" as const, ...receipt.result };
 }
+export async function listRecentAnswers(dependencies: Dependencies, context: OperationContext, limit = 10) {
+ if (!Number.isInteger(limit) || limit < 1 || limit > 20) throw new Error("answer history limit must be between 1 and 20");
+ const scoped = await scope(dependencies.repository, context), principal = context.principal ?? "anonymous";
+ const rows = await dependencies.store.query<{ id: string }>("SELECT id FROM brain_answer_receipts WHERE tenant_id=$1 AND brain_id=$2 AND (principal=$3 OR pin_id IS NOT NULL) ORDER BY created_at DESC,id DESC LIMIT $4", [scoped.tenantId, scoped.brainId, principal, limit]);
+ const answers = [];
+ for (const row of rows) {
+  try {
+   const answer = await getAnswer(dependencies, context, row.id);
+   if (answer.freshness !== "current") { answers.push({ answerId: row.id, freshness: "stale" as const }); continue; }
+   answers.push({ answerId: row.id, question: answer.question, createdAt: answer.createdAt, freshness: answer.freshness, outcome: answer.outcome, answer: answer.answer, citations: answer.citations, knowledgeGaps: answer.knowledgeGaps });
+  } catch (error) { if (!(error instanceof AnswerAccessError)) throw error; }
+ }
+ return { answers };
+}
+
 type PinDefinition = { version: 1; question: string; visibility: string[]; idempotencyKey: string; requestHash: string };
 function key(value: string) { if (!value.trim() || value.length > 256) throw new Error("idempotency key must contain 1 to 256 characters"); return value; }
 export async function readPin(repository: BrainRepository, context: OperationContext, id: string) {
@@ -110,6 +127,14 @@ export async function definePin(dependencies: Dependencies, context: OperationCo
  const path = existing ? snapshot.pages.find((page) => page.id === existing.id)!.path : "notes/questions/" + hash(input.idempotencyKey) + ".md";
  const result = await dependencies.repository.putPage(path, JSON.stringify({ version: 1, question: input.question, visibility: labels, idempotencyKey: input.idempotencyKey, requestHash } satisfies PinDefinition) + "\n", existing?.revision, { type: PIN_SOURCE, externalId: existing?.id ?? hash(input.idempotencyKey), visibilityLabels: labels }, snapshot.commit);
  return { id: result.id, revision: result.revision, replayed: false };
+}
+export async function removePin(repository: BrainRepository, context: OperationContext, id: string, expectedRevision: string) {
+ const pin = await readPin(repository, context, id);
+ if (pin.revision !== expectedRevision) throw new Error("stale pinned question revision");
+ const snapshot = await repository.snapshot();
+ const page = snapshot.pages.find((entry) => entry.id === id && !entry.deleted && entry.source?.type === PIN_SOURCE);
+ if (!page || page.revision !== expectedRevision) throw new Error("stale pinned question revision");
+ return repository.deletePage(page.path, expectedRevision, snapshot.commit);
 }
 export async function pinStatus(dependencies: Dependencies, context: OperationContext, id: string) {
  const pin = await readPin(dependencies.repository, context, id);
@@ -142,11 +167,11 @@ export function pinnedAnswerHandler(dependencies: Dependencies & { workerId: str
    await check();
    const stableAnswerId = hash("pinned-job:" + job.id);
    const prior = await dependencies.store.query<{ id: string }>("SELECT id FROM brain_answer_receipts WHERE id=$1 AND tenant_id=$2 AND brain_id=$3", [stableAnswerId, job.tenantId, input.brainId]);
-   if (prior.length) { await updateJobProgress(dependencies.store, job.id, dependencies.workerId, { answerId: stableAnswerId, pinId: pin.id, pinRevision: pin.revision }, job.tenantId); return { answerId: stableAnswerId, replayed: true }; }
+   if (prior.length) { await updateJobProgress(dependencies.store, job.id, dependencies.workerId, { answerId: stableAnswerId, pinId: pin.id, pinRevision: pin.revision }, job.tenantId, job.attempts); return { answerId: stableAnswerId, replayed: true }; }
    const provider = dependencies.provider ? { generate: (prompt: string) => Promise.race([dependencies.provider!.generate(prompt), new Promise<string>((_, reject) => { deadline = setTimeout(() => reject(new Error("local answer generation timed out")), 45000); })]) } : undefined;
-   const answer = await createAnswer({ ...dependencies, provider, check: async () => { if (renewalFailure) throw renewalFailure; await check(); } }, context, pin.question, pin, stableAnswerId);
+   const answer = await createAnswer({ ...dependencies, provider, check: async () => { if (renewalFailure) throw renewalFailure; await check(); }, progress: async (phase) => { if (renewalFailure) throw renewalFailure; await check(); await updateJobProgress(dependencies.store, job.id, dependencies.workerId, { phase, pinId: pin.id, pinRevision: pin.revision }, job.tenantId, job.attempts); } }, context, pin.question, pin, stableAnswerId);
    await check();
-   await updateJobProgress(dependencies.store, job.id, dependencies.workerId, { answerId: answer.answerId, pinId: pin.id, pinRevision: pin.revision, outcome: answer.outcome }, job.tenantId);
+   await updateJobProgress(dependencies.store, job.id, dependencies.workerId, { phase: "Answer ready", answerId: answer.answerId, pinId: pin.id, pinRevision: pin.revision, outcome: answer.outcome }, job.tenantId, job.attempts);
    return { answerId: answer.answerId, outcome: answer.outcome };
   } finally { clearInterval(timer); if (deadline) clearTimeout(deadline); }
  };

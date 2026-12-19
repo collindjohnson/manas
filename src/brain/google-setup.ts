@@ -67,6 +67,7 @@ export async function connectGoogleAccount(dependencies: Dependencies, context: 
    registered.push(await addGoogleSource({ store: transaction, repository: dependencies.repository, credentials: frozenCredentials }, context, { ...selection, accountId: credential.accountId, accountEmail: credential.email } as GoogleBoundary));
   }
   if (context.signal?.aborted) throw new GoogleApiError("authorization_cancelled", 0, false);
+  await transaction.query("UPDATE brain_google_sources SET last_error=NULL WHERE tenant_id=$1 AND brain_id=$2 AND boundary->>$3=$4 AND last_error=$5", ["local", brainId, "accountId", credential.accountId, "account_disconnected"]);
   return registered;
  });
  return { accountId: credential.accountId, email: credential.email, services, sources, credentialsStored: true, ingestionStarted: false };

@@ -35,3 +35,23 @@ describe("hybrid reciprocal rank fusion", () => {
 		await expect(rerankCandidates({ rerank: async () => [{ id: "a", score: 1 }] }, "query", candidates)).rejects.toThrow("invalid response");
 	});
 });
+
+test("adaptive title routing requires a unique multiword title", async () => {
+	const { uniqueTitleMatch } = await import("../src/brain/hybrid");
+	const path = "archive/Example-Park-with-Trees--A1111111-1111-4111-8111-111111111111.md";
+	expect(uniqueTitleMatch("example park trees", [{ path }, { path }])).toBe(path);
+	expect(uniqueTitleMatch("example park", [{ path }])).toBeUndefined();
+	expect(uniqueTitleMatch("example park trees", [{ path }, { path: "Example-park-trees.md" }])).toBeUndefined();
+	expect(uniqueTitleMatch("Index", [{ path: "INDEX.md" }])).toBeUndefined();
+});
+
+test("adaptive ranking skips agreement but scores conflicting and index matches", async () => {
+	const { adaptiveRerankCount, reciprocalRankFusion } = await import("../src/brain/hybrid");
+	const docs = Array.from({ length: 12 }, (_, i) => ({ id: String(i), documentId: String(i), path: i + ".md", text: "text" }));
+	expect(adaptiveRerankCount(reciprocalRankFusion(docs, docs), 5)).toBe(0);
+	const conflict = reciprocalRankFusion(docs, [...docs].reverse());
+	expect(adaptiveRerankCount(conflict, 3)).toBe(5);
+	expect(adaptiveRerankCount(conflict, 20)).toBe(8);
+	docs[0]!.path = "chatgpt/INDEX.md";
+	expect(adaptiveRerankCount(reciprocalRankFusion(docs, docs), 5)).toBe(5);
+});

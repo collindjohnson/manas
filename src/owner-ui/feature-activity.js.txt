@@ -1,0 +1,109 @@
+Object.assign(render, {
+ async jobs(parent, current) {
+  const [data, scheduleData, executionData] = await Promise.all([op("jobs.list", { limit: 100 }), op("projection.schedule.list", {}), op("execution.list", { limit: 25 })]); if (!current()) return false; const items = data.jobs || data, schedules = scheduleData.schedules || scheduleData, executions = executionData.executions || [], executionDetails = await Promise.all(executions.map((item) => op("execution.status", { id: item.id }))); if (!current()) return false; const activeWork = items.some((item) => ["pending", "running"].includes(item.status)) || executions.some((item) => ["pending", "running"].includes(item.status));
+  if (parent.contains(document.activeElement)) return activeWork;
+  parent.replaceChildren();
+  const intervals = [[3600, "Every hour"], [21600, "Every 6 hours"], [43200, "Every 12 hours"], [86400, "Every day"], [604800, "Every week"]];
+  const describeInterval = (seconds) => seconds % 604800 === 0 ? "every " + seconds / 604800 + " week" + (seconds === 604800 ? "" : "s") : seconds % 86400 === 0 ? "every " + seconds / 86400 + " day" + (seconds === 86400 ? "" : "s") : seconds % 3600 === 0 ? "every " + seconds / 3600 + " hour" + (seconds === 3600 ? "" : "s") : seconds % 60 === 0 ? "every " + seconds / 60 + " minutes" : "every " + seconds + " seconds";
+  const indexSchedules = schedules;
+  const recurring = card("Recurring search updates", "Choose how often Manas checks the active library for search-index updates. Connection schedules are managed on Connections.");
+  if (!indexSchedules.length) {
+   recurring.append(el("p", "No recurring search updates are scheduled. Imports still trigger their usual search updates."));
+   const cadence = choice(recurring, "indexCadence", "Run search updates", intervals.slice(1));
+   actions(recurring, button("Schedule search updates", async () => { const result = await op("projection.schedule.ensure", { intervalSeconds: Number(cadence.value) }); await load("activity"); message("Recurring search updates scheduled " + describeInterval(result.intervalSeconds) + "."); }, true));
+  } else {
+   for (const schedule of indexSchedules) {
+    const item = el("section", undefined, "schedule-item"); item.append(el("p", (schedule.enabled ? "Scheduled " : "Paused · ") + describeInterval(schedule.intervalSeconds))); item.append(el("p", (schedule.enabled ? "Next run " : "Next run when resumed: ") + new Date(schedule.nextRunAt).toLocaleString(), "muted"));
+    const options = intervals.slice(); if (!options.some(([seconds]) => seconds === schedule.intervalSeconds)) options.unshift([schedule.intervalSeconds, "Keep current cadence (" + describeInterval(schedule.intervalSeconds) + ")"]);
+    const cadence = choice(item, "cadence-" + schedule.id, "Repeat", options.map(([seconds, label]) => [String(seconds), label])); cadence.value = String(schedule.intervalSeconds);
+    if (schedule.intervalSeconds < 3600 || schedule.intervalSeconds > 604800) item.append(el("p", "This existing cadence is outside the choices available here. Choose a cadence from one hour to one week to change it.", "muted"));
+    const saveCadence = button("Save cadence", async () => { const seconds = Number(cadence.value); if (seconds < 3600 || seconds > 604800) throw new Error("Choose a cadence between one hour and one week to update this schedule."); const updated = await op("projection.schedule.update", { id: schedule.id, expectedRevision: schedule.revision, enabled: schedule.enabled, intervalSeconds: seconds }); await load("activity"); message("Search updates will run " + describeInterval(updated.intervalSeconds) + "."); });
+    saveCadence.disabled = schedule.intervalSeconds < 3600 || schedule.intervalSeconds > 604800;
+    cadence.addEventListener("change", () => { const seconds = Number(cadence.value); saveCadence.disabled = seconds < 3600 || seconds > 604800; });
+    actions(item, saveCadence, button(schedule.enabled ? "Pause schedule" : "Resume schedule", async () => { const updated = await op("projection.schedule.update", { id: schedule.id, expectedRevision: schedule.revision, enabled: !schedule.enabled }); await load("activity"); message(updated.enabled ? "Recurring search updates resumed." : "Recurring search updates paused. Current work is not cancelled."); }));
+    recurring.append(item);
+   }
+  }
+  actions(recurring, button("Manage connection schedules", () => load("connections")));
+  parent.append(recurring);
+  const executionSection = card("Agent and automation runs", "Review bounded runs, inspect their current steps, and stop work that is still in progress."); executionSection.setAttribute("aria-label", "Agent and automation runs");
+  if (!executionDetails.length) executionSection.append(el("p", "No agent or automation runs have been started.", "muted"));
+  const operationNames = { "retrieval.search": "Search the library", "retrieval.get": "Open a library item", "retrieval.related": "Find related items", "memory.recall": "Recall saved information", "context.deliver": "Prepare context", "entities.resolve": "Look up an entity", "relationships.query": "Explore relationships", "answers.get": "Open an answer", "questions.get": "Open a pinned question", "questions.list": "List pinned questions", "entities.put": "Save an entity", "relationships.put": "Save a relationship" };
+  for (const execution of executionDetails) {
+   const node = card("Run " + execution.id.slice(0, 8)); node.dataset.executionId = execution.id; node.dataset.runId = execution.id; node.tabIndex = -1; node.prepend(badge(execution.status));
+   const runLink = el("a", "Open this run directly"); runLink.href = "?screen=activity&run=" + encodeURIComponent(execution.id); runLink.addEventListener("click", (event) => { event.preventDefault(); navigateToActivityRun(execution.id); }); node.append(runLink);
+   if (execution.errorCode) node.append(el("p", "This run needs attention: " + execution.errorCode, "error"));
+   if (execution.steps?.length) { const steps = el("ol"); steps.setAttribute("aria-label", "Run steps"); for (const step of execution.steps) { const label = operationNames[step.operation] || step.operation.replaceAll(".", " "); steps.append(el("li", "Step " + (step.ordinal + 1) + ": " + label + " · " + step.status + (step.attempts > 1 ? " · " + step.attempts + " attempts" : "") + (step.durationMs ? " · " + step.durationMs + " ms" : ""))); } node.append(steps); }
+   detail(node, { jobId: execution.jobId, budget: execution.budget, usage: execution.usage, retryable: execution.retryable, steps: execution.steps }, "Technical details");
+   if (["pending", "running"].includes(execution.status)) actions(node, button("Cancel run…", async () => { if (!await confirmChange("Cancel this run?", "Manas will stop the remaining steps. Completed steps and any records already created will remain.")) return; await op("execution.cancel", { id: execution.id }); await load("activity"); message("Run cancelled. Completed work remains in the library."); }));
+   executionSection.append(node);
+  }
+  parent.append(executionSection);
+  if (!items.length) empty(parent, "No queued work.");
+  const labels = { "fathom-source-sync": "Fathom meeting import", "fathom-recording-download": "Fathom recording download", "google-source-sync": "Google source sync", "chat-source-sync": "Web chat sync", "local-source-sync": "Local folder, file, or conversation import", "local-chat-sync": "Local coding-session import", indexing: "Search update", projection: "Search update", embedding: "Search embeddings", "brain-backfill": "Content labeling", "topic-labeling": "Content labeling", "pinned-answer-refresh": "Pinned answer refresh", "reminder-delivery": "Local reminder" };
+  const searchTypes = new Set(["indexing", "projection", "embedding", "brain-backfill", "topic-labeling"]), syncTypes = new Set(["fathom-source-sync", "fathom-recording-download", "google-source-sync", "chat-source-sync", "local-source-sync", "local-chat-sync"]), groups = new Map(), groupForJob = new Map();
+  for (const item of items) {
+   let runId = item.payload?.activityRunId;
+   if (!runId && searchTypes.has(item.type)) runId = item.type === "indexing" ? items.find((candidate) => candidate.type === "embedding" && candidate.dependencyIds?.includes(item.id))?.payload?.runId : item.payload?.runId;
+   if (typeof runId !== "string" || !runId) continue;
+   if (!groups.has(runId)) groups.set(runId, []);
+   groups.get(runId).push(item); groupForJob.set(item.id, runId);
+  }
+  const renderJob = (item) => {
+   const node = card(labels[item.type] || "Background work"); node.dataset.jobId = item.id; node.prepend(badge(item.status));
+   if (item.type === "fathom-recording-download" && typeof item.payload?.recordingId === "string") node.append(el("p", "Recording " + item.payload.recordingId));
+   const reminderPhases = { queued: "Scheduled", dispatching: "Sending", delivered: "Sent", uncertain: "Outcome unclear", suppressed: "Skipped" };
+   if (item.progress?.phase) node.append(el("p", item.type === "reminder-delivery" ? reminderPhases[item.progress.phase] || "Reminder status updated" : item.progress.phase, "muted"));
+   if (typeof item.progress?.imported === "number") node.append(el("p", item.progress.imported + " items imported"));
+   if (typeof item.progress?.embedded === "number" && typeof item.progress?.scanned === "number") node.append(el("p", item.progress.embedded + " of " + item.progress.scanned + " text chunks embedded"));
+   if (typeof item.progress?.total === "number" && item.type === "indexing") node.append(el("p", item.progress.total + " library items to check"));
+   if (item.lastError) node.append(el("p", item.lastError, "error")); detail(node, item, "Technical details");
+   if (["pending", "running"].includes(item.status)) {
+    if (item.type === "reminder-delivery") actions(node, button("Cancel notification", async () => {
+     if (!await confirmChange("Cancel this notification?", "The commitment stays in your library. This only cancels its queued local notification.")) return;
+     const result = await op("reminders.cancel", { id: item.payload?.deliveryId }); await load("activity");
+     message(result.cancelled ? "Reminder cancelled. The commitment remains in your library." : "This reminder may already be starting. Current status: " + result.phase + ".");
+    }));
+    else actions(node, button("Cancel", async () => { await op("jobs.cancel", { id: item.id }); await load("activity"); message("Work cancelled."); }));
+   } else if (item.status === "failed") actions(node, button(item.type === "fathom-recording-download" ? "Retry recording download" : "Retry", async () => { await op("jobs.retry", { id: item.id, idempotencyKey: "owner-retry-" + item.id }); await load("activity"); message(item.type === "fathom-recording-download" ? "Recording download retry queued." : "Retry queued."); }));
+   return node;
+  };
+  const renderedGroups = new Set();
+  for (const item of items) {
+   const runId = groupForJob.get(item.id);
+   if (runId) {
+    if (renderedGroups.has(runId)) continue;
+    renderedGroups.add(runId);
+    const jobs = groups.get(runId), types = new Set(jobs.map((job) => job.type));
+    const syncRun = jobs.some((job) => syncTypes.has(job.type));
+    const title = syncRun ? "Sync all run" : types.has("brain-backfill") || types.has("topic-labeling") ? "Content labeling run" : types.has("embedding") ? "Search update and embeddings" : "Search update run";
+    const states = new Set(jobs.map((job) => job.status));
+    const status = states.has("running") ? "In progress" : states.has("pending") ? "Queued" : states.has("failed") ? "Needs attention" : states.has("cancelled") ? "Cancelled" : "Complete";
+    const group = card(title, activityRunSummary(jobs)); group.dataset.runId = runId; group.tabIndex = -1; group.prepend(badge(status));
+    const runLink = el("a", "Open this run directly"); runLink.href = "?screen=activity&run=" + encodeURIComponent(runId); runLink.addEventListener("click", (event) => { event.preventDefault(); navigateToActivityRun(runId); }); group.append(runLink);
+    if (syncRun && jobs.some((job) => ["pending", "running"].includes(job.status))) actions(group, button("Cancel remaining sync work", async () => { const result = await op("jobs.cancel-run", { activityRunId: runId }); await load("activity"); message(result.cancelled ? result.cancelled + " sync task" + (result.cancelled === 1 ? "" : "s") + " cancelled." : "No active sync work remained."); }));
+    const failedTasks = jobs.filter((job) => job.status === "failed");
+    if (syncRun && failedTasks.length) actions(group, button("Retry failed tasks", async () => {
+     let queued = 0; const retryErrors = [];
+     for (const failed of failedTasks) {
+      try { await op("jobs.retry", { id: failed.id, idempotencyKey: "owner-retry-" + failed.id }); queued++; }
+      catch (error) { retryErrors.push(error.message || "The retry request failed."); }
+     }
+     await load("activity");
+     const failures = retryErrors.length ? " " + retryErrors.length + " could not be queued: " + [...new Set(retryErrors)].join(" ") : "";
+     message((queued ? queued + " failed task" + (queued === 1 ? "" : "s") + " queued for retry." : "No retries were queued.") + failures, queued === 0 && retryErrors.length > 0);
+    }));
+    for (const job of jobs.slice().reverse()) group.append(renderJob(job));
+    parent.append(group); continue;
+   }
+   parent.append(renderJob(item));
+  }
+  const requestedRun = new URLSearchParams(location.search).get("run");
+  if (requestedRun) {
+   const target = Array.from(parent.querySelectorAll("[data-run-id]")).find((node) => node.dataset.runId === requestedRun);
+   if (target) { target.scrollIntoView({ block: "start" }); target.focus({ preventScroll: true }); }
+   else message("This activity run is no longer in the recent activity list.", true);
+  }
+  return activeWork;
+ },
+});

@@ -66,6 +66,7 @@ export class FilesystemSourceAdapter {
 				if (!info.isFile() || info.isSymbolicLink()) continue;
 				const sourceRelative = slashPath(relative(this.root, path));
 				const content = await readFile(path, "utf8");
+				if (entry.name.toLowerCase()==="brain index.md" && content.includes("<!-- manas:index:start -->")) continue;
 				const markdown = extname(path).toLowerCase() === ".txt" ? "# " + basename(path) + "\n\n" + content : content;
 				documents.push({
 					externalId: stableId(this.root, sourceRelative),

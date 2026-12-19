@@ -8,7 +8,7 @@ import { BrainRepository } from "../src/brain/repository";
 import { openPgliteBrainStore } from "../src/brain/store";
 import { indexBrainRepository, searchVerifiedHybridBrainRepository } from "../src/brain/pglite-indexer";
 import { remember, forget } from "../src/brain/memory";
-import { createAnswer, getAnswer, definePin, pinStatus, enqueuePinRefresh, pinnedAnswerHandler, answerFeedback, resetAnswerFeedback } from "../src/brain/maintained-answers";
+import { createAnswer, getAnswer, listRecentAnswers, definePin, removePin, pinStatus, enqueuePinRefresh, pinnedAnswerHandler, answerFeedback, resetAnswerFeedback } from "../src/brain/maintained-answers";
 import { runOneJob } from "../src/brain/jobs";
 
 test("pinned answers survive rebuilds, invalidate changed evidence, and bind feedback to exact revisions", async () => {
@@ -44,6 +44,8 @@ test("pinned answers survive rebuilds, invalidate changed evidence, and bind fee
   const current = await pinStatus(deps, personal, pin.id);
   expect(current.answer).toMatchObject({ freshness: "current", outcome: "answered", answer: "Juniper owner is Maya." });
   const answerId = (current.answer as { answerId: string }).answerId;
+  expect(await listRecentAnswers(deps, personal)).toMatchObject({ answers: [{ answerId, question: "Juniper owner", freshness: "current", outcome: "answered" }] });
+  await expect(listRecentAnswers(deps, personal, 0)).rejects.toThrow("between 1 and 20");
   const rating = { answerId, idempotencyKey: "rating", rating: 1 };
   const feedback = await answerFeedback(deps, personal, rating);
   expect(await answerFeedback(deps, personal, rating)).toEqual(feedback);
@@ -87,6 +89,7 @@ test("ad hoc answer receipts are principal-bound and never return stale private 
   const answer = await createAnswer(deps, context, "Maple");
   expect(answer.outcome).toBe("answered");
   await expect(getAnswer(deps, { ...context, principal: "second" }, answer.answerId)).rejects.toThrow("unavailable");
+  expect(await listRecentAnswers(deps, { ...context, principal: "second" })).toEqual({ answers: [] });
   expect(await getAnswer(deps, { ...context, allowedAccessLabels: [] }, answer.answerId)).toMatchObject({ freshness: "stale" });
   await repository.putPage("notes/new.md", "unrelated change");
   await indexBrainRepository(store, repository);
@@ -123,6 +126,8 @@ test("pinned refresh cancellation prevents publication and changed questions wit
   const handler = pinnedAnswerHandler({ ...deps, workerId: "worker" });
   const running = runOneJob(store, "worker", { "pinned-answer-refresh": async (job) => { await handler(job); } });
   await observed;
+  const progressRows = await store.query<{ progress: unknown }>("SELECT progress FROM brain_jobs WHERE id=$1", [queued.jobId]);
+  expect(progressRows[0]?.progress).toMatchObject({ phase: "Writing a cited answer", pinId: pin.id });
   const { cancelJob } = await import("../src/brain/jobs");
   await cancelJob(store, queued.jobId);
   release();
@@ -160,3 +165,26 @@ test("full questions recover verified keyword evidence without widening client v
   expect(calls).toBe(1);
  } finally { await store.close(); await rm(root, { recursive: true, force: true }); }
 }, 15000);
+
+test("removing a pinned question moves it to recoverable Trash and checks its revision", async () => {
+ const root = await mkdtemp(join(tmpdir(), "manas-pin-remove-"));
+ const repository = new BrainRepository(join(root, "brain"));
+ try {
+  await repository.initialize();
+  const run = promisify(execFile);
+  await run("git", ["-C", repository.root, "config", "user.name", "Test"]);
+  await run("git", ["-C", repository.root, "config", "user.email", "test@example.invalid"]);
+  await repository.putPage("notes/seed.md", "A source note for pinned questions.");
+  const owner = { scope: "write" as const, principal: "owner" };
+  const deps = { repository, store: await openPgliteBrainStore() };
+  try {
+   const pin = await definePin(deps, owner, { question: "What changed?", visibility: [], idempotencyKey: "create-pin" });
+   await expect(removePin(repository, owner, pin.id, "stale-revision")).rejects.toThrow("stale pinned question revision");
+   const removed = await removePin(repository, owner, pin.id, pin.revision);
+   expect(removed).toMatchObject({ id: pin.id, deleted: true });
+   const pages = await repository.listPages(true);
+   expect(pages.find((page) => page.id === pin.id)).toMatchObject({ deleted: true, path: expect.stringContaining(".brain/trash/") });
+   await expect(removePin(repository, owner, pin.id, pin.revision)).rejects.toThrow("unavailable");
+  } finally { await deps.store.close(); }
+ } finally { await rm(root, { recursive: true, force: true }); }
+});

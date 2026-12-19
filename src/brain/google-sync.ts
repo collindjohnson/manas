@@ -4,7 +4,7 @@ import type { BrainRepository } from "./repository";
 import { GoogleReadClient, GoogleApiError } from "../sources/google-api";
 import { readGooglePage, googleBoundaryHash, googleSourceId, type GoogleBoundary, type GoogleCursor, type GooglePage } from "../sources/google-pages";
 import { assertNormalizedDocuments } from "../sources/conformance";
-import { syncSource } from "../sources/sync";
+import { applyJournalPage } from "../sources/sync";
 import { enqueueJob } from "./jobs";
 
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -60,7 +60,7 @@ export async function syncGooglePage(options: { store: BrainStore; repository: B
   for (let index = batch.applied; index < page.documents.length; index++) {
    await check();
    const document = page.documents[index]!;
-   await syncSource({ id: sourceId, describe: () => ({ id: sourceId, version: "1", kind: "google:" + boundary.service, trusted: true }), scan: async function* () { yield document; } }, repository);
+   await applyJournalPage(repository,sourceId,[document],() => ({ id: sourceId, version: "1", kind: "google:" + boundary.service, trusted: true }),check);
    await options.faultInjector?.("after-git-write");
    await check();
    await store.transaction(async (transaction) => {

@@ -10,6 +10,7 @@ const credential: GoogleCredential = {
 function fakeKeychain() {
  const entries = new Map<string, string>();
  let rejectPointer = false;
+ let rejectChunkDeletion = false;
  const run = async (input: string) => {
   let stdout = "", code = 0;
   for (const line of input.trim().split("\n")) {
@@ -22,12 +23,12 @@ function fakeKeychain() {
     entries.set(account, fields.at(-1)!);
    } else if (fields[0] === "find-generic-password") {
     stdout = entries.get(account) ?? ""; code = entries.has(account) ? 0 : 44;
-   } else if (fields[0] === "delete-generic-password") { code = entries.delete(account) ? 0 : 44; }
+   } else if (fields[0] === "delete-generic-password") { if (rejectChunkDeletion && account !== credential.accountId) { code = 1; continue; } code = entries.delete(account) ? 0 : 44; }
    else throw new Error("unexpected command");
   }
   return { code, stdout };
  };
- return { entries, run, failPointer: (value: boolean) => { rejectPointer = value; } };
+ return { entries, run, failPointer: (value: boolean) => { rejectPointer = value; }, failChunkDeletion: (value: boolean) => { rejectChunkDeletion = value; } };
 }
 test("Google Keychain storage chunks bounded stdin writes, verifies bytes, and removes the live credential", async () => {
  const fake = fakeKeychain(), store = new MacGoogleCredentialStore(fake.run);
@@ -38,6 +39,7 @@ test("Google Keychain storage chunks bounded stdin writes, verifies bytes, and r
  expect(fake.entries.size).toBe(2); // Old committed generation is cleaned after pointer publication.
  expect((await store.get(credential.accountId)).accessToken).toBe("replacement");
  await store.remove(credential.accountId);
+ await store.remove(credential.accountId); // Disconnect retries are safe after the credential pointer is gone.
  expect(fake.entries.size).toBe(0);
  await expect(store.get(credential.accountId)).rejects.toMatchObject({ code: "credential_not_found" });
 });
@@ -64,4 +66,16 @@ test("Google Keychain compare-and-replace cannot overwrite newer consent or revi
  await store.remove(credential.accountId);
  await expect(store.replace(refreshed, initial)).rejects.toMatchObject({ code: "keychain_unavailable" });
  expect(fake.entries.has(credential.accountId)).toBe(false);
+});
+
+test("Google Keychain removal can resume chunk cleanup after an interrupted attempt", async () => {
+ const fake = fakeKeychain(), store = new MacGoogleCredentialStore(fake.run);
+ await store.put(credential);
+ fake.failChunkDeletion(true);
+ await expect(store.remove(credential.accountId)).rejects.toMatchObject({ code: "keychain_unavailable" });
+ expect(fake.entries.has(credential.accountId)).toBe(true);
+ fake.failChunkDeletion(false);
+ await store.remove(credential.accountId);
+ expect(fake.entries.size).toBe(0);
+ await expect(store.get(credential.accountId)).rejects.toMatchObject({ code: "credential_not_found" });
 });

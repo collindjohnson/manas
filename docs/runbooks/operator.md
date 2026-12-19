@@ -17,7 +17,29 @@ Catalog commands and stdio/HTTP MCP connect to the service when available. Expli
 
 Every persistent PGLite open holds an exclusive SQLite transaction in `.manas-owner.sqlite` inside the store directory. The kernel releases ownership after process death. Leave that permanent file in place; removing it while any runtime is alive could break mutual exclusion. It contains ownership bookkeeping, not canonical knowledge.
 
+## Local database storage
 
+The local worker checks for maintenance one minute after startup and hourly thereafter. Once 24 hours have passed since the last successful run, it runs ordinary `VACUUM (ANALYZE)` on high-churn tables. It yields the store between tables. The latest sample is saved in `brain_operational_state` under `local_storage_maintenance`.
+
+Look for `Manas database storage` in the service log. It reports database bytes, the largest tables including indexes and overflow data, and changes since the last sample. The runtime directory also contains WAL and cluster files. A table growing by at least 512 MiB between samples triggers `Manas rapid table growth`. Check `Manas unusually large embedding restore` warnings against the number and size of changed documents.
+
+Ordinary vacuum makes space reusable. If the runtime needs to shrink on disk, stop all writers, verify an offline backup of both the Git repository and the store, and test targeted `VACUUM (FULL, ANALYZE)` on a separate copy. Compare row counts, model coverage, retrieval and Git citation checks before switching. Retain a rollback copy. Never remove individual PostgreSQL data files by hand.
+
+### Temporary database files
+
+At local service startup, before accepting requests or starting workers, Manas checks for abandoned PostgreSQL 18 temporary relations while holding the store ownership lock. It skips recovery, prepared transactions, other clients and live temporary tables. Only unreferenced PGlite backend 0 files in the active database with expected names, ownership and page headers qualify. It leaves links, unfamiliar files and backup directories alone.
+
+Manas closes the database, stages eligible files in place, then reopens and rechecks the database identity and catalog before removing the staged files. If verification fails it attempts to put the files back. An interrupted cleanup can leave `.manas-pending-` files for the next startup to verify. Leave these files in place. This check never runs on a timer or during imports.
+
+Home → Storage shows the last successful removal time, file count and allocated bytes reclaimed. The service logs the same totals under `Manas temporary file cleanup`. Shared blocks and snapshots can make the change in volume free space smaller.
+
+### Automatic transaction log cleanup
+
+The local PGlite worker checks write-ahead log (WAL) usage after the first minute and then hourly, once the worker has been idle for 30 seconds and no local socket requests are in flight. Restarting Manas starts a fresh observation period. No separate scheduler or service restart is needed for routine cleanup.
+
+Cleanup starts when two consecutive samples show at least 512 MiB and less than 16 MiB of new WAL was written between samples. The worker asks PostgreSQL to checkpoint first. If excess preallocated segments remain, it can request up to eight log switches per hourly pass, with a checkpoint after each. It yields between switches for requests, new work and shutdown. A pass stops if PostgreSQL retains a segment. After a successful reduction, quiet passes can continue toward 128 MiB. This is a target, not a hard limit. Smaller directories stay as they are.
+
+Checks skip recovery, archiving, WAL summarization, replication slots, nonzero WAL retention, a minimum reserve above 128 MiB, unexpected segment sizes and running jobs. The worker leaves PostgreSQL settings unchanged. Look for `Manas WAL inventory` after startup and `Manas WAL maintenance` with before and after bytes and switch counts for each cleanup pass. Use `du -sk <store>/pg_wal` to check allocated KiB. Never delete transaction log files manually.
 
 ## Archive migration and canonical selection
 

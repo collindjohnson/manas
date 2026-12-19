@@ -59,6 +59,12 @@ afterAll(async () => {
 });
 
 describe("plain CLI configuration discovery", () => {
+	test("Fathom help documents the explicit repository and runtime store paths", async () => {
+		const help = await runCli(["--help"]);
+		expect(help.exitCode).toBe(0);
+		expect(help.output.data?.usage).toContain("fathom connect [--repo <brain> --store <state-directory>]");
+	});
+
 	test("index, health, and semantic-only search load the default local provider config", async () => {
 		const indexed = await runCli(["index"]);
 		expect(indexed.exitCode).toBe(0);
@@ -80,6 +86,12 @@ describe("plain CLI configuration discovery", () => {
 		const result = await runCli(["health", "--config", join(root, ".config", "manas", "config.json"), "--unknown"]);
 		expect(result.exitCode).toBe(1);
 		expect(result.output.error?.message).toContain("health does not accept arguments");
+	});
+
+	test("chat connector catalog operations cannot be routed through remote MCP", async () => {
+		const result = await runCli(["operation", "connectors.status", "--input", "{}", "--mcp-url", "http://127.0.0.1:9", "--mcp-token", "test-token"]);
+		expect(result.exitCode).toBe(1);
+		expect(result.output.error?.message).toContain("available only through the canonical local service");
 	});
 
 	test("setup repair ignores a malformed automatically discovered config when an explicit recovery file is supplied", async () => {

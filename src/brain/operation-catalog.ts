@@ -1,26 +1,28 @@
+import { parseTagArray } from "./topic-labeling";
+import { createHash } from "node:crypto";
 import { isOwnerMetadataOperation } from "./operation-registry";
 import { expandLocalQuery } from "./hybrid";
 import { RUNTIME_OPERATION_CATALOG, executeRuntimeOperation } from "./runtime-operations";
 import { LOCAL_INGESTION_CATALOG, executeLocalIngestion } from "./local-ingestion";
-import { enqueueReminder, listReminders } from "./reminders";
+import { enqueueReminder, listReminders, listOwnerReminders, cancelReminder } from "./reminders";
 import { prepareMeeting, getMeetingPreparation } from "./meeting-preparation";
 import { putOpenLoop, setOpenLoopStatus, getOpenLoop, listOpenLoops } from "./open-loops";
 import { isPrimaryEvidence } from "./evidence-contract";
 import { applyRelationshipProposal } from "./maintenance-approval";
 import { maintenanceProposals, dismissMaintenanceProposal } from "./maintenance-scan";
 import { startExecution, executionStatus, listExecutions, cancelExecution } from "./catalog-execution";
-import { ingestConversation } from "./conversation-ingestion";
+import { ingestConversation, ingestConversationBatch } from "./conversation-ingestion";
 import { RUNTIME_BACKUP_CATALOG, runtimeBackupOperations } from "../runtime-backup";
 import type { Config } from "../config";
 import { GoogleApiError } from "../sources/google-api";
 import { connectGoogleAccount } from "./google-setup";
 import type { authorizeGoogleAccount } from "../sources/google-authorization";
 import type { GoogleCredential } from "../sources/google-oauth";
-import { addGoogleSource, googleSourceStatus, enqueueGoogleSync, setGoogleSourceEnabled, scheduleGoogleSource } from "./google-jobs";
+import { addGoogleSource, googleSourceStatus, enqueueGoogleSync, setGoogleSourceEnabled, scheduleGoogleSource, disconnectGoogleAccount } from "./google-jobs";
 import type { GoogleCredentialAccess } from "../sources/google-account-client";
 import type { GoogleBoundary } from "../sources/google-pages";
 import { putEntity, putRelationship, resolveEntity, queryRelationships, entityReviews, resolveEntityReview } from "./entity-relationships";
-import { createAnswer, getAnswer, definePin, pinStatus, enqueuePinRefresh, answerFeedback, resetAnswerFeedback } from "./maintained-answers";
+import { createAnswer, getAnswer, listRecentAnswers, definePin, removePin, pinStatus, enqueuePinRefresh, answerFeedback, resetAnswerFeedback } from "./maintained-answers";
 import { enqueueClaudeTranscript, type ClaudeTranscriptInput } from "./claude-transcript-capture";
 import { stageCaptureTurn, enqueueCaptureTurn, type CaptureTurn } from "./memory-capture";
 import { deliverContext } from "./context-delivery";
@@ -33,7 +35,7 @@ import type { DurableControlPlane } from "./control-plane";
 import { createPinnedSkillRegistry } from "../skills";
 import { listSkillFeedback, recordSkillFeedback } from "./skill-feedback";
 import { diagnoseProvider } from "./providers";
-import { createJobSchedule, enqueueJob, listJobSchedules, listJobs, cancelJob } from "./jobs";
+import { createJobSchedule, enqueueJob, listJobSchedules, listJobs, cancelJob, cancelJobRun, retryFailedJob, updateProjectionSchedule, ensureProjectionSchedule, listProjectionSchedules } from "./jobs";
 import { createPersonalAccessToken, listPersonalAccessTokens, revokePersonalAccessToken } from "./access-tokens";
 import { DurableAdminActionService } from "./admin";
 import { ensureCurrentBrainProjection, indexBrainRepository, searchVerifiedHybridBrainRepository, relatedBrainPages } from "./pglite-indexer";
@@ -41,14 +43,26 @@ import { analyzeCodeDocument, brainstormIdeas, buildScorecard, buildTrajectory, 
 import { discoverAdvancedFeatures, proposeSelfMaintenance, runAdvancedEvaluation } from "./advanced-evaluation";
 import { createBrainRepositoryOperationRegistry, OperationRegistry, type JsonSchema, type OperationContext } from "./operation-registry";
 import { brainRepositoryOperationNames } from "./operations";
+import { connectChatSource, chatSourceStatus, disconnectChatSource, scheduleChatSource, selectChatWorkspace, syncChatSource } from "./connectors";
+import { readFathomSettings, writeFathomSettings } from "./fathom-settings";
+import { connectFathom, configureFathom, disconnectFathom, syncFathomNow, type FathomCredentialStore, type FathomManagementDependencies } from "./fathom-management";
+import { MacFathomCredentialStore } from "../sources/fathom-keychain";
+import { manageSchemaActivation } from "./schema-activation";
+
+import {integrationCatalog,manageIntegration} from "./integration-management";
+import {nativeProviders} from "../integrations/native";
+
+const LOCAL_CHAT_PROVIDERS = ["codex", "claude_code", "cursor", "pi"] as const;
 
 export interface CatalogDependencies {
  backupConfig?: Config;
- googleCredentials?: GoogleCredentialAccess & { put?: (credential: GoogleCredential) => Promise<void> };
+ googleCredentials?: GoogleCredentialAccess & { put?: (credential: GoogleCredential) => Promise<void>; remove?: (accountId: string) => Promise<void> };
  googleAuthorization?: typeof authorizeGoogleAccount;
 	transcriptionProvider?: import("./providers").TranscriptionProvider;
 	stateRoot?: string;
-	generationProvider?: { generate(prompt: string): Promise<string> };
+	fathomCredentials?: FathomCredentialStore;
+	fathomFetcher?: FathomManagementDependencies["fetcher"];
+	generationProvider?: { id?: string; fingerprint?: string; generate(prompt: string): Promise<string> };
 	repository: Parameters<typeof createBrainRepositoryOperationRegistry>[0];
 	store?: BrainStore;
 	controlPlane?: DurableControlPlane;
@@ -58,11 +72,14 @@ export interface CatalogDependencies {
 }
 
 export const CONTROL_OPERATION_CATALOG = [
+ ...integrationCatalog,
  ...RUNTIME_BACKUP_CATALOG,
  ...LOCAL_INGESTION_CATALOG,
  ...RUNTIME_OPERATION_CATALOG,
  { name: "reminders.enqueue", scope: "admin", boundary: "local-only", schema: { type: "object", required: ["id", "expectedRevision"], properties: { id: { type: "string" }, expectedRevision: { type: "string" } }, additionalProperties: false } },
  { name: "reminders.list", scope: "read", boundary: "remote-safe", schema: { type: "object", properties: { limit: { type: "integer", minimum: 1, maximum: 100 }, after: { type: "string" } }, additionalProperties: false } },
+ { name: "reminders.owner.list", scope: "admin", boundary: "local-only", schema: { type: "object", properties: { limit: { type: "integer", minimum: 1, maximum: 100 } }, additionalProperties: false } },
+ { name: "reminders.cancel", scope: "admin", boundary: "local-only", schema: { type: "object", required: ["id"], properties: { id: { type: "string", minLength: 1, maxLength: 256 } }, additionalProperties: false } },
  { name: "meetings.prepare", scope: "write", boundary: "remote-safe", schema: { type: "object", required: ["idempotencyKey"], properties: { idempotencyKey: { type: "string" }, meetingId: { type: "string" }, title: { type: "string" }, participants: { type: "array", items: { type: "string" }, maxItems: 8 }, since: { type: "string" }, maximumEvidence: { type: "integer", minimum: 1, maximum: 20 } }, additionalProperties: false } },
  { name: "meetings.get", scope: "read", boundary: "remote-safe", schema: { type: "object", required: ["id"], properties: { id: { type: "string" } }, additionalProperties: false } },
  { name: "loops.put", scope: "write", boundary: "remote-safe", schema: { type: "object", required: ["title", "evidence", "idempotencyKey"], properties: { id: { type: "string" }, expectedRevision: { type: "string" }, idempotencyKey: { type: "string" }, title: { type: "string" }, participants: { type: "array", items: { type: "string" } }, dueAt: { type: "string" }, evidence: { type: "array", items: { type: "object" } }, visibility: { type: "array", items: { type: "string" } } }, additionalProperties: false } },
@@ -74,8 +91,27 @@ export const CONTROL_OPERATION_CATALOG = [
  {"name":"execution.status","scope":"admin","boundary":"local-only","schema":{"type":"object","required":["id"],"properties":{"id":{"type":"string"},"includeHistoricalResults":{"type":"boolean"}},"additionalProperties":false}},
  {"name":"execution.list","scope":"admin","boundary":"local-only","schema":{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":100},"before":{"type":"string"}},"additionalProperties":false}},
  {"name":"execution.cancel","scope":"admin","boundary":"local-only","schema":{"type":"object","required":["id"],"properties":{"id":{"type":"string"}},"additionalProperties":false}},
+ { name: "sources.conversation.batch", scope: "admin", boundary: "local-only", schema: { type: "object", required: ["conversations"], properties: { conversations: { type: "array", maxItems: 10, items: { type: "object" } } }, additionalProperties: false } },
  { name: "sources.conversation.ingest", scope: "admin", boundary: "local-only", schema: { type: "object", required: ["conversation"], properties: { conversation: { type: "object" }, dryRun: { type: "boolean" } }, additionalProperties: false } },
+ { name: "local-source.list", scope: "admin", boundary: "local-only", schema: { type: "object", properties: {}, additionalProperties: false } },
+ { name: "local-source.enable", scope: "admin", boundary: "local-only", schema: { type: "object", required: ["id", "expectedRevision", "enabled"], properties: { id: { type: "string", minLength: 1, maxLength: 128 }, expectedRevision: { type: "string", minLength: 1, maxLength: 128 }, enabled: { type: "boolean" } }, additionalProperties: false } },
+ { name: "local-source.enqueue", scope: "admin", boundary: "local-only", schema: { type: "object", required: ["kind", "path", "idempotencyKey"], properties: { kind: { type: "string", enum: ["folder", "file", "export"] }, path: { type: "string", minLength: 1, maxLength: 4096 }, sourceId: { type: "string", maxLength: 128 }, format: { type: "string", enum: ["eml", "mbox", "ics", "meeting", "document"] }, provider: { type: "string", enum: ["chatgpt", "claude"] }, idempotencyKey: { type: "string", minLength: 1, maxLength: 256 } }, additionalProperties: false } },
+ { name: "local-chat.discover", scope: "admin", boundary: "local-only", schema: { type: "object", properties: { provider: { type: "string", enum: [...LOCAL_CHAT_PROVIDERS] } }, additionalProperties: false } },
+ { name: "local-chat.enqueue", scope: "admin", boundary: "local-only", schema: { type: "object", required: ["provider", "idempotencyKey"], properties: { provider: { type: "string", enum: [...LOCAL_CHAT_PROVIDERS] }, idempotencyKey: { type: "string", minLength: 1, maxLength: 256 } }, additionalProperties: false } },
+ { name: "fathom.status", scope: "admin", boundary: "local-only", schema: { type: "object", properties: {}, additionalProperties: false } },
+ { name: "fathom.connect", scope: "admin", boundary: "local-only", schema: { type: "object", required: ["apiKey", "initialImport", "dailySync", "downloadRecordings"], properties: { apiKey: { type: "string", minLength: 1, maxLength: 4096 }, initialImport: { type: "boolean" }, dailySync: { type: "boolean" }, downloadRecordings: { type: "boolean" } }, additionalProperties: false } },
+ { name: "fathom.sync-now", scope: "admin", boundary: "local-only", schema: { type: "object", properties: {}, additionalProperties: false } },
+ { name: "fathom.configure", scope: "admin", boundary: "local-only", schema: { type: "object", properties: { dailySync: { type: "boolean" }, downloadRecordings: { type: "boolean" } }, additionalProperties: false } },
+ { name: "fathom.disconnect", scope: "admin", boundary: "local-only", schema: { type: "object", properties: {}, additionalProperties: false } },
+ { name: "fathom.recordings", scope: "admin", boundary: "local-only", schema: { type: "object", required: ["enabled"], properties: { enabled: { type: "boolean" } }, additionalProperties: false } },
+ { name: "connectors.connect", scope: "admin", boundary: "local-only", schema: { type: "object", required: ["provider"], properties: { provider: { type: "string", enum: ["chatgpt", "claude", "grok", "cursor"] } }, additionalProperties: false } },
+ { name: "connectors.status", scope: "admin", boundary: "local-only", schema: { type: "object", properties: { provider: { type: "string", enum: ["chatgpt", "claude", "grok", "cursor"] } }, additionalProperties: false } },
+ { name: "connectors.sync", scope: "admin", boundary: "local-only", schema: { type: "object", required: ["provider"], properties: { provider: { type: "string", enum: ["chatgpt", "claude", "grok", "cursor"] }, dryRun: { type: "boolean" }, limit: { type: "integer", minimum: 1, maximum: 10000 }, full: { type: "boolean" } }, additionalProperties: false } },
+ { name: "connectors.schedule", scope: "admin", boundary: "local-only", schema: { type: "object", required: ["provider", "enabled"], properties: { provider: { type: "string", enum: ["chatgpt", "claude", "grok", "cursor"] }, enabled: { type: "boolean" } }, additionalProperties: false } },
+ { name: "connectors.disconnect", scope: "admin", boundary: "local-only", schema: { type: "object", required: ["provider"], properties: { provider: { type: "string", enum: ["chatgpt", "claude", "grok", "cursor"] } }, additionalProperties: false } },
+ { name: "connectors.select-workspace", scope: "admin", boundary: "local-only", schema: { type: "object", required: ["provider", "workspaceId"], properties: { provider: { type: "string", enum: ["claude"] }, workspaceId: { type: "string", minLength: 1, maxLength: 512 } }, additionalProperties: false } },
  { name: "google.accounts.connect", scope: "admin", boundary: "local-only", schema: { type: "object", required: ["clientFile", "email", "boundaries"], properties: { clientFile: { type: "string" }, email: { type: "string" }, boundaries: { type: "array", items: { type: "object" } } }, additionalProperties: false } },
+ { name: "google.accounts.disconnect", scope: "admin", boundary: "local-only", schema: { type: "object", required: ["accountId", "idempotencyKey"], properties: { accountId: { type: "string", pattern: "^[a-f0-9]{64}$" }, idempotencyKey: { type: "string", minLength: 1, maxLength: 128 } }, additionalProperties: false } },
 
  { name: "google.sources.add", scope: "admin", boundary: "local-only", schema: { type: "object", required: ["boundary"], properties: { boundary: { type: "object" } }, additionalProperties: false } },
  { name: "google.sources.enable", scope: "admin", boundary: "local-only", schema: { type: "object", required: ["id", "expectedRevision", "enabled", "idempotencyKey"], properties: { id: { type: "string" }, expectedRevision: { type: "string" }, enabled: { type: "boolean" }, idempotencyKey: { type: "string" } }, additionalProperties: false } },
@@ -103,32 +139,43 @@ export const CONTROL_OPERATION_CATALOG = [
 	{ name: "retrieval.get", scope: "read", boundary: "remote-safe", schema: { type: "object", required: ["id"], properties: { id: { type: "string" } }, additionalProperties: false } },
 	{ name: "retrieval.related", scope: "read", boundary: "remote-safe", schema: { type: "object", required: ["id"], properties: { id: { type: "string" } }, additionalProperties: false } },
  {"name": "answers.get", "scope": "read", "boundary": "remote-safe", "schema": {"type": "object", "required": ["answerId"], "properties": {"answerId": {"type": "string"}}, "additionalProperties": false}},
+ {"name": "answers.recent", "scope": "admin", "boundary": "local-only", "schema": {"type": "object", "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 20}}, "additionalProperties": false}},
  {"name": "answers.feedback", "scope": "write", "boundary": "remote-safe", "schema": {"type": "object", "required": ["answerId", "rating", "idempotencyKey"], "properties": {"answerId": {"type": "string"}, "rating": {"type": "integer", "minimum": -1, "maximum": 1}, "idempotencyKey": {"type": "string"}}, "additionalProperties": false}},
  {"name": "answers.feedback.reset", "scope": "write", "boundary": "remote-safe", "schema": {"type": "object", "required": ["answerId"], "properties": {"answerId": {"type": "string"}}, "additionalProperties": false}},
  {"name": "questions.put", "scope": "write", "boundary": "remote-safe", "schema": {"type": "object", "required": ["question", "idempotencyKey"], "properties": {"question": {"type": "string"}, "idempotencyKey": {"type": "string"}, "id": {"type": "string"}, "expectedRevision": {"type": "string"}, "visibility": {"type": "array", "items": {"type": "string"}}}, "additionalProperties": false}},
  {"name": "questions.get", "scope": "read", "boundary": "remote-safe", "schema": {"type": "object", "required": ["id"], "properties": {"id": {"type": "string"}}, "additionalProperties": false}},
+ {"name": "questions.delete", "scope": "write", "boundary": "remote-safe", "schema": {"type": "object", "required": ["id", "expectedRevision"], "properties": {"id": {"type": "string"}, "expectedRevision": {"type": "string"}}, "additionalProperties": false}},
  {"name": "questions.refresh", "scope": "write", "boundary": "remote-safe", "schema": {"type": "object", "required": ["id"], "properties": {"id": {"type": "string"}}, "additionalProperties": false}},
  {"name": "questions.list", "scope": "read", "boundary": "remote-safe", "schema": {"type": "object", "required": [], "properties": {}, "additionalProperties": false}},
 	{ name: "reasoning.answer", scope: "read", boundary: "remote-safe", schema: { type: "object", required: ["question"], properties: { question: { type: "string" } }, additionalProperties: false } },
 	{ name: "models.diagnose", scope: "read", boundary: "local-only", schema: { type: "object", required: ["endpoint"], properties: { endpoint: { type: "string" }, privacy: { type: "string", enum: ["local", "hosted"] } }, additionalProperties: false } },
 	{ name: "models.activate", scope: "write", boundary: "local-only", schema: { type: "object", required: ["kind", "fingerprint"], properties: { kind: { type: "string" }, fingerprint: { type: "string" }, descriptor: { type: "object" } }, additionalProperties: false } },
 	{ name: "jobs.run-one", scope: "admin", boundary: "local-only", schema: { type: "object", properties: {}, additionalProperties: false } },
-	{ name: "jobs.list", scope: "read", boundary: "remote-safe", schema: { type: "object", properties: { limit: { type: "integer", minimum: 1, maximum: 1000 } }, additionalProperties: false } },
-	{ name: "jobs.enqueue", scope: "admin", boundary: "local-only", schema: { type: "object", required: ["type", "payload"], properties: { type: { type: "string" }, payload: { type: "object" }, availableAt: { type: "string" }, dependencyIds: { type: "array", items: { type: "string" } }, dependencyFailurePolicy: { type: "string", enum: ["cancel", "dead-letter", "degraded"] }, idempotencyKey: { type: "string" } }, additionalProperties: false } },
+	{ name: "jobs.list", scope: "read", boundary: "remote-safe", schema: { type: "object", properties: { limit: { type: "integer", minimum: 1, maximum: 1000 }, documentId: { type: "string", minLength: 1, maxLength: 256 }, status: { type: "string", enum: ["pending", "running", "complete", "failed", "cancelled"] } }, additionalProperties: false } },
+	{ name: "jobs.enqueue", scope: "admin", boundary: "local-only", schema: { type: "object", required: ["type", "payload"], properties: { type: { type: "string" }, payload: { type: "object" }, priority: { type: "integer" }, availableAt: { type: "string" }, dependencyIds: { type: "array", items: { type: "string" } }, dependencyFailurePolicy: { type: "string", enum: ["cancel", "dead-letter", "degraded"] }, idempotencyKey: { type: "string" } }, additionalProperties: false } },
 	{ name: "jobs.cancel", scope: "write", boundary: "remote-safe", schema: { type: "object", required: ["id"], properties: { id: { type: "string" } }, additionalProperties: false } },
+	{ name: "jobs.cancel-run", scope: "admin", boundary: "local-only", schema: { type: "object", required: ["activityRunId"], properties: { activityRunId: { type: "string", minLength: 1, maxLength: 128 } }, additionalProperties: false } },
+	{ name: "jobs.retry", scope: "admin", boundary: "local-only", schema: { type: "object", required: ["id", "idempotencyKey"], properties: { id: { type: "string" }, idempotencyKey: { type: "string" } }, additionalProperties: false } },
 	{ name: "jobs.schedule", scope: "admin", boundary: "local-only", schema: { type: "object", required: ["type", "payload", "intervalSeconds"], properties: { type: { type: "string" }, payload: { type: "object" }, intervalSeconds: { type: "integer", minimum: 1 }, nextRunAt: { type: "string" } }, additionalProperties: false } },
+	{ name: "projection.schedule.list", scope: "read", boundary: "local-only", schema: { type: "object", properties: {}, additionalProperties: false } },
+	{ name: "projection.schedule.update", scope: "admin", boundary: "local-only", schema: { type: "object", required: ["id", "expectedRevision", "enabled"], properties: { id: { type: "string" }, expectedRevision: { type: "string", minLength: 64, maxLength: 64 }, enabled: { type: "boolean" }, intervalSeconds: { type: "integer", minimum: 3600, maximum: 604800 } }, additionalProperties: false } },
+	{ name: "projection.schedule.ensure", scope: "admin", boundary: "local-only", schema: { type: "object", required: ["intervalSeconds"], properties: { intervalSeconds: { type: "integer", minimum: 3600, maximum: 604800 } }, additionalProperties: false } },
 	{ name: "jobs.schedules", scope: "read", boundary: "remote-safe", schema: { type: "object", properties: {}, additionalProperties: false } },
 	{ name: "sources.list", scope: "read", boundary: "remote-safe", schema: { type: "object", properties: { brainId: { type: "string" } }, additionalProperties: false } },
 	{ name: "sources.enable", scope: "admin", boundary: "remote-safe", schema: { type: "object", required: ["id", "enabled", "confirmation", "idempotencyKey"], properties: { id: { type: "string" }, enabled: { type: "boolean" }, confirmation: { type: "string" }, idempotencyKey: { type: "string" } }, additionalProperties: false } },
 	{ name: "admin.dashboard", scope: "admin", boundary: "remote-safe", schema: { type: "object", properties: {}, additionalProperties: false } },
+	{ name: "admin.directory", scope: "admin", boundary: "remote-safe", schema: { type: "object", properties: {}, additionalProperties: false } },
+	{ name: "admin.tenants.list", scope: "admin", boundary: "local-only", schema: { type: "object", properties: {}, additionalProperties: false } },
 	{ name: "admin.audit", scope: "admin", boundary: "remote-safe", schema: { type: "object", properties: { limit: { type: "integer", minimum: 1, maximum: 1000 } }, additionalProperties: false } },
 	{ name: "admin.audit.page", scope: "admin", boundary: "remote-safe", schema: { type: "object", properties: { limit: { type: "integer", minimum: 1, maximum: 1000 }, after: { type: "string" } }, additionalProperties: false } },
 	{ name: "admin.user.create", scope: "admin", boundary: "remote-safe", schema: { type: "object", required: ["id"], properties: { id: { type: "string" } }, additionalProperties: false } },
 	{ name: "admin.tenant.create", scope: "admin", boundary: "remote-safe", schema: { type: "object", required: ["id", "name", "ownerUserId"], properties: { id: { type: "string" }, name: { type: "string" }, ownerUserId: { type: "string" } }, additionalProperties: false } },
 	{ name: "admin.brain.create", scope: "admin", boundary: "remote-safe", schema: { type: "object", required: ["id", "name"], properties: { id: { type: "string" }, name: { type: "string" }, canonicalRemote: { type: "string" } }, additionalProperties: false } },
 	{ name: "admin.membership.grant", scope: "admin", boundary: "remote-safe", schema: { type: "object", required: ["userId", "role"], properties: { userId: { type: "string" }, brainId: { type: "string" }, role: { type: "string", enum: ["member", "admin", "owner"] }, visibilityLabels: { type: "array", items: { type: "string" } } }, additionalProperties: false } },
+	{ name: "admin.membership.revoke", scope: "admin", boundary: "remote-safe", schema: { type: "object", required: ["userId", "confirmation", "idempotencyKey"], properties: { userId: { type: "string" }, brainId: { type: "string" }, confirmation: { type: "string" }, idempotencyKey: { type: "string" } }, additionalProperties: false } },
 	{ name: "admin.group.create", scope: "admin", boundary: "remote-safe", schema: { type: "object", required: ["id", "name"], properties: { id: { type: "string" }, name: { type: "string" } }, additionalProperties: false } },
 	{ name: "admin.group.member-add", scope: "admin", boundary: "remote-safe", schema: { type: "object", required: ["groupId", "userId"], properties: { groupId: { type: "string" }, userId: { type: "string" } }, additionalProperties: false } },
+	{ name: "admin.group.member-remove", scope: "admin", boundary: "remote-safe", schema: { type: "object", required: ["groupId", "userId", "confirmation", "idempotencyKey"], properties: { groupId: { type: "string" }, userId: { type: "string" }, confirmation: { type: "string" }, idempotencyKey: { type: "string" } }, additionalProperties: false } },
 	{ name: "admin.visibility.grant", scope: "admin", boundary: "remote-safe", schema: { type: "object", required: ["brainId", "subjectType", "subjectId", "label"], properties: { brainId: { type: "string" }, subjectType: { type: "string", enum: ["user", "group", "tenant"] }, subjectId: { type: "string" }, label: { type: "string" } }, additionalProperties: false } },
 	{ name: "admin.source.register", scope: "admin", boundary: "remote-safe", schema: { type: "object", required: ["id", "brainId", "version", "kind"], properties: { id: { type: "string" }, brainId: { type: "string" }, version: { type: "string" }, kind: { type: "string" }, compatibility: { type: "object" } }, additionalProperties: false } },
 	{ name: "admin.oauth-client.create", scope: "admin", boundary: "remote-safe", schema: { type: "object", required: ["id", "name", "redirectUris", "scopes"], properties: { id: { type: "string" }, name: { type: "string" }, redirectUris: { type: "array", items: { type: "string" } }, scopes: { type: "array", items: { type: "string" } }, publicClient: { type: "boolean" }, clientSecret: { type: "string" } }, additionalProperties: false } },
@@ -136,6 +183,9 @@ export const CONTROL_OPERATION_CATALOG = [
 	{ name: "admin.token.create", scope: "admin", boundary: "remote-safe", schema: { type: "object", required: ["name", "scopes"], properties: { name: { type: "string" }, scopes: { type: "array", items: { type: "string", enum: ["read", "write", "admin"] } }, userId: { type: "string" }, expiresAt: { type: "string" } }, additionalProperties: false } },
 	{ name: "admin.token.list", scope: "admin", boundary: "remote-safe", schema: { type: "object", properties: {}, additionalProperties: false } },
 	{ name: "admin.token.revoke", scope: "admin", boundary: "remote-safe", schema: { type: "object", required: ["id", "confirmation", "idempotencyKey"], properties: { id: { type: "string" }, confirmation: { type: "string" }, idempotencyKey: { type: "string" } }, additionalProperties: false } },
+	{ name: "admin.session.list", scope: "admin", boundary: "local-only", schema: { type: "object", properties: { limit: { type: "integer", minimum: 1, maximum: 100 } }, additionalProperties: false } },
+	{ name: "admin.session.create", scope: "admin", boundary: "local-only", schema: { type: "object", required: ["userId"], properties: { userId: { type: "string", minLength: 1, maxLength: 256 } }, additionalProperties: false } },
+	{ name: "admin.session.revoke", scope: "admin", boundary: "local-only", schema: { type: "object", required: ["id", "confirmation", "idempotencyKey"], properties: { id: { type: "string", minLength: 1, maxLength: 128 }, confirmation: { type: "string", minLength: 1, maxLength: 256 }, idempotencyKey: { type: "string", minLength: 1, maxLength: 128 } }, additionalProperties: false } },
 	{ name: "auth.session.create", scope: "write", boundary: "remote-safe", schema: { type: "object", required: ["userId"], properties: { userId: { type: "string" } }, additionalProperties: false } },
 	{ name: "auth.session.revoke", scope: "write", boundary: "remote-safe", schema: { type: "object", required: ["sessionId"], properties: { sessionId: { type: "string" } }, additionalProperties: false } },
 	{ name: "quota.consume", scope: "write", boundary: "remote-safe", schema: { type: "object", required: ["operation", "units", "limit", "windowMs"], properties: { operation: { type: "string" }, units: { type: "integer", minimum: 0 }, limit: { type: "integer", minimum: 0 }, windowMs: { type: "integer", minimum: 1 } }, additionalProperties: false } },
@@ -152,6 +202,11 @@ export const CONTROL_OPERATION_CATALOG = [
 	{ name: "schema.upgrade.plan", scope: "admin", boundary: "local-only", schema: { type: "object", required: ["brainId", "fromVersion", "toVersion", "changes"], properties: { brainId: { type: "string" }, fromVersion: { type: "string" }, toVersion: { type: "string" }, changes: { type: "array" } }, additionalProperties: false } },
 	{ name: "schema.upgrade.approve", scope: "admin", boundary: "local-only", schema: { type: "object", required: ["id"], properties: { id: { type: "string" } }, additionalProperties: false } },
 	{ name: "schema.upgrade.apply", scope: "admin", boundary: "local-only", schema: { type: "object", required: ["id"], properties: { id: { type: "string" } }, additionalProperties: false } },
+	{ name: "schema.activation.list", scope: "admin", boundary: "local-only", schema: { type: "object", properties: {}, additionalProperties: false } },
+	{ name: "schema.activation.preview", scope: "admin", boundary: "local-only", schema: { type: "object", required: ["targetPack"], properties: { targetPack: { type: "object" } }, additionalProperties: false } },
+	{ name: "schema.activation.approve", scope: "admin", boundary: "local-only", schema: { type: "object", required: ["id"], properties: { id: { type: "string" } }, additionalProperties: false } },
+	{ name: "schema.activation.apply", scope: "admin", boundary: "local-only", schema: { type: "object", required: ["id"], properties: { id: { type: "string" } }, additionalProperties: false } },
+	{ name: "schema.activation.rollback", scope: "admin", boundary: "local-only", schema: { type: "object", required: ["id"], properties: { id: { type: "string" } }, additionalProperties: false } },
 	{ name: "rollback.record", scope: "admin", boundary: "local-only", schema: { type: "object", required: ["brainId", "targetKind", "targetId", "rollbackRef"], properties: { brainId: { type: "string" }, runId: { type: "string" }, targetKind: { type: "string" }, targetId: { type: "string" }, rollbackRef: { type: "string" }, metadata: { type: "object" } }, additionalProperties: false } },
 	{ name: "migration.drill", scope: "admin", boundary: "local-only", schema: { type: "object", required: ["stage"], properties: { stage: { type: "string" } }, additionalProperties: false } },
 	{ name: "security.check", scope: "admin", boundary: "local-only", schema: { type: "object", properties: {}, additionalProperties: false } },
@@ -202,6 +257,28 @@ export function assertOperationCatalog(): void {
 	for (const entry of CONTROL_OPERATION_CATALOG) if (!entry.schema.type || !entry.scope || !entry.boundary) throw new Error("operation catalog entry is incomplete");
 }
 
+function searchReader(source: import("./repository").BrainRepository) {
+	// Re-resolve HEAD on every freshness check. Only immutable data is shared.
+	const byCommit = new Map<string, Awaited<ReturnType<typeof source.snapshot>>>();
+	const pages = new Map<string, ReturnType<typeof source.readPage>>();
+	return {
+		root: source.root,
+		async snapshot(ref?: string) {
+			const commit = ref ?? await source.head?.();
+			const cached = commit && byCommit.get(commit);
+			if (cached) return cached;
+			const value = await source.snapshot(commit);
+			byCommit.set(value.commit, value);
+			return value;
+		},
+		readPage(snapshot: import("./repository").BrainSnapshot, id: string) {
+			const key = JSON.stringify([snapshot.commit, id]);
+			if (!pages.has(key)) pages.set(key, source.readPage(snapshot, id));
+			return pages.get(key)!;
+		},
+	};
+}
+
 export function createFullOperationRegistry(dependencies: CatalogDependencies): OperationRegistry {
 	assertOperationCatalog();
 	const registry = createBrainRepositoryOperationRegistry(dependencies.repository);
@@ -211,11 +288,13 @@ export function createFullOperationRegistry(dependencies: CatalogDependencies): 
 			const custom = dependencies.handlers?.[entry.name];
 			if (custom) return custom(context, input as Record<string, unknown>);
 			const args = input as Record<string, unknown>;
-            if (RUNTIME_OPERATION_CATALOG.some((operation) => operation.name === entry.name)) return executeRuntimeOperation({ repository: dependencies.repository as import("./repository").BrainRepository, store: dependencies.store, config: dependencies.backupConfig, embeddingProvider: dependencies.embeddingProvider, transcriptionProvider: dependencies.transcriptionProvider }, context, entry.name, args);
+            if (RUNTIME_OPERATION_CATALOG.some((operation) => operation.name === entry.name)) return executeRuntimeOperation({ repository: dependencies.repository as import("./repository").BrainRepository, store: dependencies.store, config: dependencies.backupConfig, embeddingProvider: dependencies.embeddingProvider, generationProvider: dependencies.generationProvider, transcriptionProvider: dependencies.transcriptionProvider }, context, entry.name, args);
             if (LOCAL_INGESTION_CATALOG.some((operation) => operation.name === entry.name)) return executeLocalIngestion({ repository: dependencies.repository as import("./repository").BrainRepository, store: dependency(dependencies.store, "local ingestion") }, context, entry.name, args);
 
+            const source = dependencies.repository as import("./repository").BrainRepository;
+            const reader = entry.name.startsWith("retrieval.") ? searchReader(source) : source;
             if (entry.name === "projection.rebuild" || entry.name === "retrieval.search" || entry.name === "retrieval.related" || entry.name === "reasoning.answer") {
-                const repository = dependencies.repository as import("./repository").BrainRepository;
+                const repository = reader;
                 const snapshot = await repository.snapshot() as Awaited<ReturnType<typeof repository.snapshot>> & { tenantId?: string };
                 if (context.tenantId && context.tenantId !== (snapshot.tenantId ?? "local") || context.brainId && context.brainId !== snapshot.brainId) throw new Error("brain scope is not authorized");
                 if (entry.name === "projection.rebuild") {
@@ -224,7 +303,7 @@ export function createFullOperationRegistry(dependencies: CatalogDependencies): 
                     return indexBrainRepository(dependency(dependencies.store, "projection"), repository);
                 }
                 context.signal?.throwIfAborted();
-                await ensureCurrentBrainProjection(dependency(dependencies.store, "retrieval"), repository);
+                await ensureCurrentBrainProjection(dependency(dependencies.store, "retrieval"), repository, {allowInFlight:entry.name==="retrieval.search"});
                 context.signal?.throwIfAborted();
             }
 
@@ -235,10 +314,126 @@ export function createFullOperationRegistry(dependencies: CatalogDependencies): 
              if (entry.name === "execution.list") return listExecutions(execution, context, args as unknown as Parameters<typeof listExecutions>[2]);
              return cancelExecution(execution, context, String(args.id));
             }
-            if (entry.name === "sources.conversation.ingest") return ingestConversation({ repository: dependencies.repository as import("./repository").BrainRepository, store: dependency(dependencies.store, "conversation ingestion") }, context, args as { conversation: unknown; dryRun?: boolean });
+            if (entry.name === "sources.conversation.batch") {
+                if (context.allowedAccessLabels !== undefined) throw new Error("Owner access required");
+                return ingestConversationBatch({ repository: dependencies.repository as import("./repository").BrainRepository, store: dependency(dependencies.store,"conversation ingestion"), embeddingProvider: dependencies.embeddingProvider, generationProvider: dependencies.generationProvider }, context, args.conversations as unknown[]);
+            }
+            if (entry.name === "sources.conversation.ingest") return ingestConversation({ repository: dependencies.repository as import("./repository").BrainRepository, store: dependency(dependencies.store, "conversation ingestion"), embeddingProvider: dependencies.embeddingProvider, generationProvider: dependencies.generationProvider }, context, args as { conversation: unknown; dryRun?: boolean });
+            if (entry.name === "local-source.list") {
+                const repository = dependencies.repository as import("./repository").BrainRepository;
+                const brainId = (await repository.getIdentity()).brainId;
+                if (context.scope !== "admin" || context.allowedAccessLabels !== undefined || context.tenantId && context.tenantId !== "local" || context.brainId && context.brainId !== brainId) throw Object.assign(new Error("Local source details require unrestricted owner access."), { code: "owner_access_required", retryable: false, suggestedFix: "Use the authenticated local owner browser." });
+                if (!dependencies.store) throw new Error("Local sources require the service operational store.");
+                const [states, settings, pages] = await Promise.all([
+                    dependencies.store.query<{ key: string; value: unknown; updated_at: string }>("SELECT key,value,updated_at FROM brain_operational_state WHERE key LIKE 'local-source:%' ORDER BY updated_at DESC"),
+                    repository.getSettings(),
+                    repository.listPages(true),
+                ]);
+                const legacyIds = new Map(Object.keys(settings.sources ?? {}).map((id) => ["local-source:" + createHash("sha256").update(JSON.stringify(["local", brainId, id])).digest("hex"), id]));
+                const sources = [];
+                for (const row of states) {
+                    const value = (typeof row.value === "string" ? JSON.parse(row.value) : row.value) as { sourceId?: string; binding?: { kind?: string; root?: string; format?: string }; filePaths?: string[]; enabled?: boolean };
+                    const id = value.sourceId ?? legacyIds.get(row.key);
+                    if (!id || !value.binding || !["filesystem", "import"].includes(String(value.binding.kind))) continue;
+                    const sourcePages = pages.filter((page) => page.source?.type === id);
+                    const filePaths = [...new Set([...(value.filePaths ?? []), ...sourcePages.map((page) => page.source?.provenance?.sourcePath).filter((path): path is string => typeof path === "string")])].sort();
+                    const kind = value.binding.kind === "filesystem" ? "folder" : "file";
+                    const path = kind === "folder" ? value.binding.root : filePaths[0];
+                    const retrieved = sourcePages.map((page) => page.source?.provenance?.retrievedAt).filter((date): date is string => typeof date === "string" && Number.isFinite(Date.parse(date))).sort((left, right) => Date.parse(right) - Date.parse(left))[0];
+                    sources.push({ id, kind, ...(path ? { path } : {}), ...(kind === "file" ? { filePaths, format: value.binding.format } : {}), enabled: value.enabled !== false, revision: new Date(row.updated_at).toISOString(), itemCount: sourcePages.filter((page) => !page.deleted).length, lastImportedAt: retrieved ?? null, canSync: kind === "folder" ? typeof path === "string" : filePaths.length > 0 });
+                }
+                return { sources };
+            }
+            if (entry.name === "local-source.enable") {
+                const repository = dependencies.repository as import("./repository").BrainRepository;
+                const brainId = (await repository.getIdentity()).brainId;
+                if (context.scope !== "admin" || context.allowedAccessLabels !== undefined || context.tenantId && context.tenantId !== "local" || context.brainId && context.brainId !== brainId) throw Object.assign(new Error("Local source controls require unrestricted owner access."), { code: "owner_access_required", retryable: false, suggestedFix: "Use the authenticated local owner browser." });
+                if (!dependencies.store) throw new Error("Local source controls require the service operational store.");
+                const sourceId = String(args.id);
+                const stateKey = "local-source:" + createHash("sha256").update(JSON.stringify(["local", brainId, sourceId])).digest("hex");
+                const rows = await dependencies.store.query<{ value: unknown; updated_at: string }>("SELECT value,updated_at FROM brain_operational_state WHERE key=$1", [stateKey]);
+                const row = rows[0];
+                if (!row) throw Object.assign(new Error("The saved local source was not found."), { code: "local_source_not_found", retryable: false, suggestedFix: "Refresh Connections and select the source again." });
+                if (new Date(row.updated_at).toISOString() !== args.expectedRevision) throw Object.assign(new Error("The local source changed since this page loaded."), { code: "revision_conflict", retryable: true, suggestedFix: "Refresh Connections and try again." });
+                const value = (typeof row.value === "string" ? JSON.parse(row.value) : row.value) as { sourceId?: string; binding?: { kind?: string } };
+                if (value.sourceId !== sourceId || !value.binding || !["filesystem", "import"].includes(String(value.binding.kind))) throw Object.assign(new Error("This record is not a managed local source."), { code: "local_source_not_found", retryable: false, suggestedFix: "Refresh Connections to see saved local sources." });
+                const updated = await dependencies.store.query<{ updated_at: string }>("UPDATE brain_operational_state SET value=jsonb_set(value,'{enabled}',to_jsonb($3::boolean),true),updated_at=now() WHERE key=$1 AND updated_at=$2::timestamptz RETURNING updated_at", [stateKey, row.updated_at, args.enabled as boolean]);
+                if (!updated[0]) throw Object.assign(new Error("The local source changed while it was being updated."), { code: "revision_conflict", retryable: true, suggestedFix: "Refresh Connections and try again." });
+                return { id: sourceId, enabled: args.enabled as boolean, revision: new Date(updated[0].updated_at).toISOString() };
+            }
+            if (entry.name === "local-chat.discover") {
+                const repository = dependencies.repository as import("./repository").BrainRepository;
+                const localChat = await import("./local-chat-management");
+                if (args.provider !== undefined && !localChat.isLocalChatProvider(args.provider)) throw new Error("Choose a supported local session provider.");
+                return localChat.discoverLocalCodingChatsForOwner({ context, repository, ...(localChat.isLocalChatProvider(args.provider) ? { provider: args.provider } : {}) });
+            }
+            if (entry.name === "local-chat.enqueue") {
+                const repository = dependencies.repository as import("./repository").BrainRepository;
+                const localChat = await import("./local-chat-management");
+                if (!localChat.isLocalChatProvider(args.provider) || typeof args.idempotencyKey !== "string") throw new Error("Choose a supported local session provider.");
+                return localChat.enqueueLocalCodingChatSync({ context, repository, store: dependencies.store, provider: args.provider, idempotencyKey: args.idempotencyKey });
+            }
+            if (entry.name === "local-source.enqueue") {
+                const repository = dependencies.repository as import("./repository").BrainRepository;
+                const brainId = (await repository.getIdentity()).brainId;
+                if (context.scope !== "admin" || context.allowedAccessLabels !== undefined || context.tenantId && context.tenantId !== "local" || context.brainId && context.brainId !== brainId) throw Object.assign(new Error("Local imports require unrestricted owner access."), { code: "owner_access_required", retryable: false, suggestedFix: "Use the authenticated local owner browser." });
+                if (!dependencies.store) throw new Error("Local imports require the service operational store.");
+                const kind = args.kind;
+                if (kind === "file" && (! ["eml", "mbox", "ics", "meeting", "document"].includes(String(args.format)) || args.provider !== undefined) || kind === "folder" && (args.format !== undefined || args.provider !== undefined) || kind === "export" && (args.format !== undefined || !["chatgpt", "claude"].includes(String(args.provider)))) throw new Error("local import format does not match the selected item");
+                if (typeof args.path !== "string" || !args.path.startsWith("/")) throw new Error("local imports require an absolute path");
+                if (typeof args.sourceId === "string") {
+                    const stateKey = "local-source:" + createHash("sha256").update(JSON.stringify(["local", brainId, args.sourceId])).digest("hex");
+                    const saved = await dependencies.store.query<{ value: unknown }>("SELECT value FROM brain_operational_state WHERE key=$1", [stateKey]);
+                    if (saved[0]) {
+                        const state = (typeof saved[0].value === "string" ? JSON.parse(saved[0].value) : saved[0].value) as { sourceId?: string; enabled?: boolean };
+                        if (state.sourceId === args.sourceId && state.enabled === false) throw Object.assign(new Error("Ingestion is paused for this local source."), { code: "local_source_paused", retryable: false, suggestedFix: "Resume the source in Connections before refreshing it." });
+                    }
+                }
+                const payload = { kind, path: args.path, ...(typeof args.sourceId === "string" ? { sourceId: args.sourceId } : {}), ...(typeof args.format === "string" ? { format: args.format } : {}), ...(typeof args.provider === "string" ? { provider: args.provider } : {}) };
+                return enqueueJob(dependencies.store, { type: "local-source-sync", tenantId: "local", priority: 80, maxAttempts: 5, payload, idempotencyKey: `local-source:${args.idempotencyKey}` });
+            }
+            if (entry.name.startsWith("integrations.")) {
+                return manageIntegration({store:dependency(dependencies.store,"integrations"),repository:dependencies.repository as import("./repository").BrainRepository,native:nativeProviders()},context,entry.name.slice("integrations.".length),args);
+            }
+            if (entry.name.startsWith("fathom.")) {
+                const store = dependency(dependencies.store, "Fathom connector"), repository = dependencies.repository as import("./repository").BrainRepository;
+                const brainId = (await repository.getIdentity()).brainId;
+                if (context.scope !== "admin" || context.allowedAccessLabels !== undefined || context.tenantId && context.tenantId !== "local" || context.brainId && context.brainId !== brainId) throw new GoogleApiError("owner_access_required", 403, false);
+                const management = { store, stateRoot: dependency(dependencies.stateRoot, "state root"), credentials: dependencies.fathomCredentials ?? new MacFathomCredentialStore(), ...(dependencies.fathomFetcher ? { fetcher: dependencies.fathomFetcher } : {}) };
+                if (entry.name === "fathom.connect") return connectFathom(management, args as { apiKey: string; initialImport: boolean; dailySync: boolean; downloadRecordings: boolean });
+                if (entry.name === "fathom.sync-now") return syncFathomNow(management);
+                if (entry.name === "fathom.configure") return configureFathom(management, args as { dailySync?: boolean; downloadRecordings?: boolean });
+                if (entry.name === "fathom.disconnect") return disconnectFathom(management);
+                if (entry.name === "fathom.recordings") return writeFathomSettings(dependency(dependencies.stateRoot, "state root"), { downloadRecordings: args.enabled as boolean });
+                if (entry.name === "fathom.status") {
+                    const settings = await readFathomSettings(dependency(dependencies.stateRoot, "state root"));
+                    const schedules = await store.query<{ enabled: boolean; next_run_at: string }>("SELECT enabled,next_run_at FROM brain_job_schedules WHERE tenant_id='local' AND type='fathom-source-sync' ORDER BY next_run_at DESC LIMIT 1");
+                    const jobs = await store.query<{ status: string; progress: unknown; created_at: string; updated_at: string; last_error: string | null }>("SELECT status,progress,created_at,updated_at,last_error FROM brain_jobs WHERE tenant_id='local' AND type='fathom-source-sync' ORDER BY created_at DESC LIMIT 1");
+                    const downloads = await store.query<{ status: string; count: number; permission_failures: number }>("SELECT status,count(*)::int AS count,count(*) FILTER (WHERE progress->>'permissionFailure'='true')::int AS permission_failures FROM brain_jobs WHERE tenant_id='local' AND type='fathom-recording-download' GROUP BY status");
+                    return { connected: true, schedule: schedules[0] ? { enabled: schedules[0].enabled, nextRunAt: schedules[0].next_run_at } : null, lastJob: jobs[0] ?? null, downloads: Object.fromEntries(downloads.map(row => [row.status, { count: row.count, permissionFailures: row.permission_failures }])), downloadRecordings: settings.downloadRecordings };
+                }
+                await store.transaction(async (tx) => {
+                    await tx.query("UPDATE brain_job_schedules SET enabled=false,updated_at=now() WHERE tenant_id='local' AND type='fathom-source-sync'");
+                    await tx.query("UPDATE brain_jobs SET status='cancelled',worker_id=NULL,lease_expires_at=NULL,updated_at=now() WHERE tenant_id='local' AND type IN ('fathom-source-sync','fathom-recording-download') AND status IN ('pending','running')");
+                });
+                return { disconnected: true, futureWorkCancelled: true, importedContentRetained: true };
+            }
+            if (entry.name.startsWith("connectors.")) {
+                const connector = { store: dependency(dependencies.store, "chat connectors"), stateRoot: dependency(dependencies.stateRoot, "state root") };
+                const canonicalBrainId = (await (dependencies.repository as unknown as { getIdentity(): Promise<{ brainId: string }> }).getIdentity()).brainId;
+                if (context.brainId && context.brainId !== canonicalBrainId) throw Object.assign(new Error("chat connectors are restricted to the canonical brain"), { code: "brain_scope_mismatch" });
+                const scopedContext = { ...context, brainId: canonicalBrainId };
+                if (entry.name === "connectors.connect") return connectChatSource(connector, scopedContext, args as { provider: string });
+                if (entry.name === "connectors.status") return chatSourceStatus(connector, scopedContext, args as { provider?: string });
+                if (entry.name === "connectors.sync") return syncChatSource(connector, scopedContext, args as { provider: string; dryRun?: boolean; limit?: number; full?: boolean });
+                if (entry.name === "connectors.schedule") return scheduleChatSource(connector, scopedContext, args as { provider: string; enabled: boolean });
+                if (entry.name === "connectors.select-workspace") return selectChatWorkspace(connector, scopedContext, args as { provider: string; workspaceId: string });
+                return disconnectChatSource(connector, scopedContext, args as { provider: string });
+            }
             if (entry.name.startsWith("backup.")) return runtimeBackupOperations(dependency(dependencies.backupConfig, "backup configuration")).find((operation) => operation.name === entry.name)!.execute(context, args);
 			const controlContext = { principal: context.principal ?? "anonymous", tenantId: context.tenantId ?? "local", ...(context.brainId ? { brainId: context.brainId } : {}), scope: context.scope };
             if (entry.name === "google.accounts.connect") return connectGoogleAccount({ store: dependency(dependencies.store, "Google account setup"), repository: dependencies.repository as import("./repository").BrainRepository, credentials: dependencies.googleCredentials, authorize: dependencies.googleAuthorization }, context, args as unknown as Parameters<typeof connectGoogleAccount>[2]);
+            if (entry.name === "google.accounts.disconnect") return disconnectGoogleAccount({ store: dependency(dependencies.store, "Google account disconnect"), repository: dependencies.repository as import("./repository").BrainRepository, credentials: dependencies.googleCredentials }, context, args as { accountId: string; idempotencyKey: string });
             if (entry.name.startsWith("google.sources.")) {
                 const google = { store: dependency(dependencies.store, "Google ingestion"), repository: dependencies.repository as import("./repository").BrainRepository, credentials: dependencies.googleCredentials };
                 if (entry.name === "google.sources.add") return addGoogleSource(google, context, args.boundary as GoogleBoundary);
@@ -249,7 +444,10 @@ export function createFullOperationRegistry(dependencies: CatalogDependencies): 
             }
             if (entry.name.startsWith("reminders.")) {
                 const repository = dependencies.repository as import("./repository").BrainRepository, store = dependency(dependencies.store, "reminders");
-                return entry.name === "reminders.enqueue" ? enqueueReminder(repository, store, context, args as { id: string; expectedRevision: string }) : listReminders(repository, store, context, args);
+                if (entry.name === "reminders.enqueue") return enqueueReminder(repository, store, context, args as { id: string; expectedRevision: string });
+                if (entry.name === "reminders.owner.list") return listOwnerReminders(repository, store, context, args.limit as number | undefined);
+                if (entry.name === "reminders.cancel") return cancelReminder(repository, store, context, String(args.id));
+                return listReminders(repository, store, context, args);
             }
             if (entry.name.startsWith("meetings.")) {
                 const repository = dependencies.repository as import("./repository").BrainRepository;
@@ -287,25 +485,31 @@ export function createFullOperationRegistry(dependencies: CatalogDependencies): 
 				if (entry.name === "memory.recall") return recall(repository, context, args as unknown as { query: string; limit?: number });
 				if (entry.name === "memory.history") return memoryHistory(repository, context, String(args.id), args.limit as number | undefined);
 				const result = entry.name === "memory.remember" ? await remember(repository, context, args as unknown as MemoryWriteInput) : entry.name === "memory.correct" ? await correct(repository, context, args as unknown as MemoryCorrectInput) : await forget(repository, context, args as unknown as MemoryForgetInput);
-				if (dependencies.store) await indexBrainRepository(dependencies.store, repository);
+				if (dependencies.store) await ensureCurrentBrainProjection(dependencies.store, repository);
 				return result;
 			}
             if (entry.name.startsWith("jobs.") && context.allowedAccessLabels !== undefined || (entry.name === "jobs.enqueue" || entry.name === "jobs.schedule") && context.scope !== "admin") throw new GoogleApiError("owner_access_required", 403, false);
-			if (entry.name === "jobs.list") return listJobs(dependency(dependencies.store, "jobs"), Number(args.limit ?? 100), context.tenantId);
+			if (entry.name === "jobs.list") return listJobs(dependency(dependencies.store, "jobs"), Number(args.limit ?? 100), context.tenantId, typeof args.status === "string" ? args.status : undefined, typeof args.documentId === "string" ? args.documentId : undefined);
+            if ((entry.name === "jobs.enqueue" || entry.name === "jobs.schedule") && args.type === "integration-sync") throw new Error("Use integrations sync or schedule for managed selections");
             if (entry.name === "jobs.enqueue") {
                 const availableAt = typeof args.availableAt === "string" ? new Date(args.availableAt) : undefined;
                 if (availableAt && Number.isNaN(availableAt.getTime())) throw new Error("invalid job availability timestamp");
-                return enqueueJob(dependency(dependencies.store, "jobs"), { type: String(args.type), payload: args.payload, tenantId: context.tenantId, availableAt, dependencyIds: Array.isArray(args.dependencyIds) ? args.dependencyIds as string[] : [], dependencyFailurePolicy: args.dependencyFailurePolicy as "cancel" | "dead-letter" | "degraded" | undefined, idempotencyKey: args.idempotencyKey as string | undefined });
+                return enqueueJob(dependency(dependencies.store, "jobs"), { type: String(args.type), payload: args.payload, tenantId: context.tenantId, priority: typeof args.priority === "number" ? args.priority : undefined, availableAt, dependencyIds: Array.isArray(args.dependencyIds) ? args.dependencyIds as string[] : [], dependencyFailurePolicy: args.dependencyFailurePolicy as "cancel" | "dead-letter" | "degraded" | undefined, idempotencyKey: args.idempotencyKey as string | undefined });
             }
 			if (entry.name === "jobs.cancel") return cancelJob(dependency(dependencies.store, "jobs"), String(args.id), context.tenantId);
+			if (entry.name === "jobs.cancel-run") return { cancelled: await cancelJobRun(dependency(dependencies.store, "jobs"), String(args.activityRunId), context.tenantId) };
+			if (entry.name === "jobs.retry") return retryFailedJob(dependency(dependencies.store, "jobs"), { jobId: String(args.id), tenantId: context.tenantId, idempotencyKey: String(args.idempotencyKey) });
 			if (entry.name === "jobs.schedule") {
 				const nextRunAt = typeof args.nextRunAt === "string" ? new Date(args.nextRunAt) : undefined;
 				if (nextRunAt && Number.isNaN(nextRunAt.getTime())) throw new Error("invalid job schedule timestamp");
 				return createJobSchedule(dependency(dependencies.store, "jobs"), { type: String(args.type), payload: args.payload, intervalSeconds: Number(args.intervalSeconds), tenantId: context.tenantId, ...(nextRunAt ? { nextRunAt } : {}) });
 			}
 			if (entry.name === "jobs.schedules") return listJobSchedules(dependency(dependencies.store, "jobs"), context.tenantId);
+			if (entry.name === "projection.schedule.list") return listProjectionSchedules(dependency(dependencies.store, "jobs"), { repositoryRoot: String((dependencies.repository as import("./repository").BrainRepository).root), tenantId: context.tenantId });
+			if (entry.name === "projection.schedule.update") return updateProjectionSchedule(dependency(dependencies.store, "jobs"), { id: String(args.id), repositoryRoot: String((dependencies.repository as import("./repository").BrainRepository).root), tenantId: context.tenantId, expectedRevision: String(args.expectedRevision), enabled: Boolean(args.enabled), ...(typeof args.intervalSeconds === "number" ? { intervalSeconds: args.intervalSeconds } : {}) });
+			if (entry.name === "projection.schedule.ensure") return ensureProjectionSchedule(dependency(dependencies.store, "jobs"), { repositoryRoot: String((dependencies.repository as import("./repository").BrainRepository).root), tenantId: context.tenantId, intervalSeconds: Number(args.intervalSeconds) });
 			if (entry.name === "retrieval.get" || entry.name === "retrieval.related") {
-				const repository = dependencies.repository as unknown as Parameters<typeof searchVerifiedHybridBrainRepository>[1];
+				const repository = reader as unknown as Parameters<typeof searchVerifiedHybridBrainRepository>[1];
 				const snapshot = await repository.snapshot();
 				if (context.tenantId && context.tenantId !== (snapshot.tenantId ?? "local") || context.brainId && context.brainId !== snapshot.brainId) throw new Error("brain scope is not authorized");
 				const page = snapshot.pages.find((page) => page.id === args.id && !page.deleted && !page.stale && memoryIsActive(page));
@@ -314,37 +518,56 @@ export function createFullOperationRegistry(dependencies: CatalogDependencies): 
 				return { ...page, ...(await repository.readPage(snapshot, page.id)), commit: snapshot.commit };
 			}
 			if (entry.name === "retrieval.search") {
-				const repository = dependencies.repository as unknown as Parameters<typeof searchVerifiedHybridBrainRepository>[1];
+				const repository = reader as unknown as Parameters<typeof searchVerifiedHybridBrainRepository>[1];
 				const snapshot = await repository.snapshot();
 				const options = (args.options ?? {}) as SearchOptions;
 				validateSearchOptions(options);
 				const limit = Number(args.limit ?? options.limit ?? 20);
 				if (options.mode === "semantic" && !dependencies.embeddingProvider) return { query: String(args.query), results: [], degraded: true, diagnostics: ["Configure a local embedding provider."], requestedMode: "semantic", effectiveMode: "unavailable" };
 				const hasFilters = ["provider", "project", "repository", "workspace", "role", "after", "before"].some((key) => options[key as keyof SearchOptions] !== undefined);
-				const candidates = await searchVerifiedHybridBrainRepository(dependency(dependencies.store, "retrieval"), repository, String(args.query), { limit: hasFilters ? 100 : limit, mode: options.mode, expand: args.expand === true && options.mode !== "semantic", brainId: context.brainId ?? snapshot.brainId, tenantId: context.tenantId ?? "local", allowedAccessLabels: context.allowedAccessLabels, embeddingProvider: options.mode === "keyword" ? undefined : dependencies.embeddingProvider, rerankerProvider: options.mode === "keyword" && args.rerank !== true ? undefined : dependencies.rerankerProvider });
+				const candidates = await searchVerifiedHybridBrainRepository(dependency(dependencies.store, "retrieval"), repository, String(args.query), { limit: hasFilters ? 100 : limit, mode: options.mode, expand: args.expand === true && options.mode !== "semantic", brainId: context.brainId ?? snapshot.brainId, tenantId: context.tenantId ?? "local", allowedAccessLabels: context.allowedAccessLabels, embeddingProvider: options.mode === "keyword" ? undefined : dependencies.embeddingProvider, forceRerank: args.rerank === true, rerankerProvider: args.rerank === false || (options.mode === "keyword" && args.rerank !== true) ? undefined : dependencies.rerankerProvider });
 				const results = [];
 				for (const candidate of candidates) {
 					const content = (await repository.readPage(snapshot, candidate.citation.documentId)).content;
-					const values = parseFrontmatter(content)?.values ?? {};
-					const metadata = snapshot.pages.find((page) => page.id === candidate.citation.documentId)?.source?.provenance?.metadata ?? {};
-					const field = (name: string) => String(values[name] ?? metadata[name] ?? "");
+					const frontmatter = parseFrontmatter(content), values = frontmatter?.values ?? {};
+					const provenanceMetadata = snapshot.pages.find((page) => page.id === candidate.citation.documentId)?.source?.provenance?.metadata ?? {};
+					const field = (name: string) => String(values[name] ?? provenanceMetadata[name] ?? "");
 					if (["provider", "project", "repository", "workspace"].some((key) => options[key as keyof SearchOptions] && field(key) !== options[key as keyof SearchOptions])) continue;
 					if (options.role && !new RegExp("^" + options.role + ":", "mi").test(candidate.verifiedText)) continue;
 					const at = field("updated_at") || field("created_at");
 					if (options.after && (!at || Date.parse(at) < Date.parse(options.after)) || options.before && (!at || Date.parse(at) > Date.parse(options.before))) continue;
-					results.push({ ...candidate, metadata: values });
+					const hasTags = Object.hasOwn(values,"tags");
+					const tags = hasTags ? parseTagArray(frontmatter!.header,"tags") : [];
+					const projected = candidate.metadata ?? {};
+					const source = String(values.source ?? projected.source ?? values.provider ?? "");
+					const topicTags = tags.filter((tag) => tag.startsWith("topic/")).map((tag) => tag.slice("topic/".length));
+					const businessLabels = tags.filter((tag) => /^(client|company|platform|work|technology)\//.test(tag));
+					const metadata = {
+						...values,
+						...(source ? { source, provider: String(values.provider ?? source) } : {}),
+						...((values.content_type ?? values.contentType ?? projected.contentType) ? { contentType: values.content_type ?? values.contentType ?? projected.contentType } : {}),
+						...((values.project ?? projected.project) ? { project: values.project ?? projected.project } : {}),
+						topicTags: hasTags ? topicTags : Array.isArray(projected.topicTags) ? projected.topicTags : [],
+						businessLabels: hasTags ? businessLabels : Array.isArray(projected.businessLabels) ? projected.businessLabels : [],
+						...((values.source_url ?? values.sourceUrl ?? projected.sourceUrl) ? { sourceUrl: values.source_url ?? values.sourceUrl ?? projected.sourceUrl } : {}),
+						...((typeof values.recording_available === "boolean" ? values.recording_available : projected.recordingAvailable) !== undefined ? { recordingAvailable: typeof values.recording_available === "boolean" ? values.recording_available : projected.recordingAvailable } : {}),
+						recordingLinks: Object.hasOwn(values,"recording_links") ? parseTagArray(frontmatter!.header,"recording_links") : Array.isArray(projected.recordingLinks) ? projected.recordingLinks : [],
+					};
+					results.push({ ...candidate, metadata });
 				}
-				return { query: String(args.query), ...(args.expand === true && options.mode !== "semantic" ? { variants: expandLocalQuery(String(args.query)) } : {}), results: results.slice(0, limit) };
+				return { query: String(args.query), ...(!dependencies.embeddingProvider && options.mode !== "keyword" ? { effectiveMode: "keyword" } : {}), ...(args.expand === true && options.mode !== "semantic" ? { variants: expandLocalQuery(String(args.query)) } : {}), results: results.slice(0, limit) };
 			}
             if (entry.name === "reasoning.answer" || entry.name.startsWith("answers.") || entry.name.startsWith("questions.")) {
                 const repository = dependencies.repository as import("./repository").BrainRepository;
                 const maintained = { store: dependency(dependencies.store, "answers"), repository, provider: dependencies.generationProvider, searchOptions: { embeddingProvider: dependencies.embeddingProvider, rerankerProvider: dependencies.rerankerProvider } };
                 if (entry.name === "reasoning.answer") return createAnswer(maintained, context, String(args.question));
                 if (entry.name === "answers.get") return getAnswer(maintained, context, String(args.answerId));
+                if (entry.name === "answers.recent") return listRecentAnswers(maintained, context, args.limit === undefined ? undefined : Number(args.limit));
                 if (entry.name === "answers.feedback") return answerFeedback(maintained, context, args as unknown as Parameters<typeof answerFeedback>[2]);
                 if (entry.name === "answers.feedback.reset") return resetAnswerFeedback(maintained, context, String(args.answerId));
                 if (entry.name === "questions.put") return definePin(maintained, context, args as unknown as Parameters<typeof definePin>[2]);
                 if (entry.name === "questions.get") return pinStatus(maintained, context, String(args.id));
+                if (entry.name === "questions.delete") return removePin(repository, context, String(args.id), String(args.expectedRevision));
                 if (entry.name === "questions.refresh") return enqueuePinRefresh(maintained, context, String(args.id));
                 const pins = [];
                 for (const page of (await repository.snapshot()).pages.filter((page) => !page.deleted && page.source?.type === "manas-pinned-question")) {
@@ -406,14 +629,26 @@ export function createFullOperationRegistry(dependencies: CatalogDependencies): 
 			}
 			const control = dependency(dependencies.controlPlane, "control-plane");
 			if (entry.name === "admin.dashboard") return control.dashboard(controlContext);
+			if (entry.name === "admin.directory") return control.directory(controlContext);
+			if (entry.name === "admin.tenants.list") return control.listTenants(controlContext);
 			if (entry.name === "admin.audit") return control.listAudit(controlContext, Number(args.limit ?? 100));
 			if (entry.name === "admin.audit.page") return control.listAuditPage(controlContext, Number(args.limit ?? 100), args.after as string | undefined);
 			if (entry.name === "admin.user.create") return control.createUser(controlContext, { id: String(args.id) });
 			if (entry.name === "admin.tenant.create") return control.createTenant(controlContext, { id: String(args.id), name: String(args.name), ownerUserId: String(args.ownerUserId) });
 			if (entry.name === "admin.brain.create") return control.createBrain(controlContext, { id: String(args.id), name: String(args.name), canonicalRemote: args.canonicalRemote as string | undefined });
 			if (entry.name === "admin.membership.grant") return control.grantMembership(controlContext, { userId: String(args.userId), brainId: args.brainId as string | undefined, role: String(args.role) as "member" | "admin" | "owner", visibilityLabels: Array.isArray(args.visibilityLabels) ? args.visibilityLabels as string[] : undefined });
+			if (entry.name === "admin.membership.revoke") {
+				const userId = String(args.userId), brainId = args.brainId as string | undefined;
+				const targetId = brainId ? "membership:b:" + encodeURIComponent(brainId) + ":" + encodeURIComponent(userId) : "membership:t:" + encodeURIComponent(userId);
+				const confirmation = String(args.confirmation);
+				return new DurableAdminActionService(dependency(dependencies.store, "admin actions")).execute({ ...controlContext, idempotencyKey: String(args.idempotencyKey), confirmation }, { action: entry.name, targetId, confirmation, resolve: async () => (await dependencies.store!.query<{ user_id: string }>(brainId ? "SELECT user_id FROM brain_members WHERE user_id = $1 AND tenant_id = $2 AND brain_id = $3" : "SELECT user_id FROM brain_memberships WHERE user_id = $1 AND tenant_id = $2", brainId ? [userId, controlContext.tenantId, brainId] : [userId, controlContext.tenantId])).length > 0, perform: async () => { await control.revokeMembership(controlContext, { userId, ...(brainId ? { brainId } : {}) }); return { userId, ...(brainId ? { brainId } : {}), revoked: true }; } });
+			}
 			if (entry.name === "admin.group.create") return control.createGroup(controlContext, { id: String(args.id), name: String(args.name) });
 			if (entry.name === "admin.group.member-add") return control.addGroupMember(controlContext, { groupId: String(args.groupId), userId: String(args.userId) });
+			if (entry.name === "admin.group.member-remove") {
+				const groupId = String(args.groupId), userId = String(args.userId), targetId = "group-member:" + encodeURIComponent(groupId) + ":" + encodeURIComponent(userId), confirmation = String(args.confirmation);
+				return new DurableAdminActionService(dependency(dependencies.store, "admin actions")).execute({ ...controlContext, idempotencyKey: String(args.idempotencyKey), confirmation }, { action: entry.name, targetId, confirmation, resolve: async () => (await dependencies.store!.query<{ group_id: string }>("SELECT gm.group_id FROM brain_group_members gm JOIN brain_groups g ON g.id = gm.group_id WHERE gm.group_id = $1 AND gm.user_id = $2 AND g.tenant_id = $3", [groupId, userId, controlContext.tenantId])).length > 0, perform: async () => { await control.removeGroupMember(controlContext, { groupId, userId }); return { groupId, userId, removed: true }; } });
+			}
 			if (entry.name === "admin.visibility.grant") return control.grantVisibility(controlContext, { brainId: String(args.brainId), subjectType: String(args.subjectType) as "user" | "group" | "tenant", subjectId: String(args.subjectId), label: String(args.label) });
 			if (entry.name === "admin.source.register") return control.registerSource(controlContext, { id: String(args.id), brainId: String(args.brainId), version: String(args.version), kind: String(args.kind), compatibility: args.compatibility as Record<string, unknown> | undefined });
 			if (entry.name === "admin.oauth-client.create") return control.registerOAuthClient(controlContext, { id: String(args.id), name: String(args.name), redirectUris: args.redirectUris as string[], scopes: args.scopes as never, publicClient: args.publicClient as boolean | undefined, clientSecret: args.clientSecret as string | undefined });
@@ -431,6 +666,16 @@ export function createFullOperationRegistry(dependencies: CatalogDependencies): 
 				const id = String(args.id);
 				return new DurableAdminActionService(dependency(dependencies.store, "admin actions")).execute({ ...controlContext, idempotencyKey: String(args.idempotencyKey), confirmation: String(args.confirmation) }, { action: entry.name, targetId: id, confirmation: String(args.confirmation), resolve: async () => (await dependencies.store!.query<{ id: string }>("SELECT id FROM brain_access_tokens WHERE id = $1 AND tenant_id = $2 AND revoked_at IS NULL", [id, controlContext.tenantId])).length > 0, perform: async () => { await revokePersonalAccessToken(dependency(dependencies.store, "tokens"), id, controlContext.tenantId); return { id, revoked: true }; } });
 			}
+			if (entry.name === "admin.session.list") return { sessions: await control.listActiveWebSessions(controlContext, args.limit as number | undefined) };
+			if (entry.name === "admin.session.create") {
+				const userId = String(args.userId), directory = await control.directory(controlContext) as { users: Array<{ id: string }> };
+				if (!directory.users.some((user) => user.id === userId)) throw Object.assign(new Error("Choose a user who belongs to the selected workspace."), { code: "session_user_unavailable", retryable: false });
+				return { session: await control.createWebSession(controlContext, userId) };
+			}
+			if (entry.name === "admin.session.revoke") {
+				const id = String(args.id);
+				return new DurableAdminActionService(dependency(dependencies.store, "admin actions")).execute({ ...controlContext, idempotencyKey: String(args.idempotencyKey), confirmation: String(args.confirmation) }, { action: entry.name, targetId: id, confirmation: String(args.confirmation), resolve: async () => (await dependencies.store!.query<{ id: string }>("SELECT id FROM brain_web_sessions WHERE id=$1 AND tenant_id=$2 AND revoked_at IS NULL AND idle_expires_at>now() AND absolute_expires_at>now()", [id, controlContext.tenantId])).length > 0, perform: async () => { await control.revokeWebSessionRecord(controlContext, id); return { id, revoked: true }; } });
+			}
 			if (entry.name === "sources.list") return control.listSources(controlContext, args.brainId as string | undefined);
 			if (entry.name === "sources.enable") {
 				const id = String(args.id);
@@ -446,6 +691,7 @@ export function createFullOperationRegistry(dependencies: CatalogDependencies): 
 			if (entry.name === "schema.upgrade.plan") return control.planSchemaUpgrade(controlContext, { brainId: String(args.brainId), fromVersion: String(args.fromVersion), toVersion: String(args.toVersion), changes: args.changes as never });
 			if (entry.name === "schema.upgrade.approve") return control.approveSchemaUpgrade(controlContext, String(args.id));
 			if (entry.name === "schema.upgrade.apply") return control.setSchemaUpgradeStatus(controlContext, String(args.id), "applied");
+			if (entry.name.startsWith("schema.activation.")) return manageSchemaActivation({ repository: dependencies.repository as unknown as import("./repository").AuthoritativeBrainRepository & import("./schema-upgrades").SchemaUpgradeRepository, store: dependency(dependencies.store, "schema activation"), context, action: entry.name.slice("schema.activation.".length) as "list" | "preview" | "approve" | "apply" | "rollback", input: args });
 			if (entry.name === "rollback.record") return control.recordRollback(controlContext, { brainId: String(args.brainId), runId: args.runId as string | undefined, targetKind: String(args.targetKind), targetId: String(args.targetId), rollbackRef: String(args.rollbackRef), metadata: args.metadata as Record<string, unknown> | undefined });
 			if (entry.name === "migration.drill") return control.recordMigrationDrill(controlContext, { brainId: context.brainId ?? "local", stage: String(args.stage), evidence: { legacyRetentionRequired: true } });
 			throw new Error("operation requires an explicit application handler");

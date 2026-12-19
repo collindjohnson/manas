@@ -1,0 +1,345 @@
+Object.assign(render, {
+ async fathom(parent, overview) {
+  const status = overview ?? await api("fathom/status");
+  if (status.unavailable) { parent.append(card("Fathom status unavailable", "Manas could not read this connection right now. Refresh Connections to try again.")); return; }
+  const node = card("Fathom", "Import meeting transcripts and summaries. Disconnecting preserves imported meetings and recordings."); node.dataset.connectionId = "fathom";
+  node.prepend(badge(status.connected ? "connected" : status.credentialState === "needs_attention" ? "needs_attention" : status.credentialState === "unsupported" ? "unavailable" : "not_connected"));
+  if (status.connected) {
+   node.append(el("p", "Connected · macOS Keychain · " + (typeof status.meetingsImported === "number" ? status.meetingsImported + " meetings imported" : "meeting count unavailable")));
+   node.append(el("p", "Daily sync: " + (status.schedule?.enabled ? "On · next run " + new Date(status.schedule.nextRunAt).toLocaleString() : "Off · sync manually")));
+   node.append(el("p", "Turning daily sync off pauses future runs. Imports already in progress continue; use Activity to cancel current work.", "muted"));
+   const last = status.lastJob;
+   if (!last) node.append(el("p", "No meeting import has run yet."));
+   else {
+    const progress = last.progress && typeof last.progress === "object" ? last.progress : {};
+    const detailText = [progress.phase, typeof progress.imported === "number" ? progress.imported + " meetings imported" : null, typeof progress.listed === "number" ? progress.listed + " meetings checked" : null].filter(Boolean).join(" · ");
+    node.append(el("p", "Latest import: " + last.status + (last.updated_at ? " · " + new Date(last.updated_at).toLocaleString() : "") + (detailText ? " · " + detailText : "")));
+    if (last.status === "failed") node.append(el("p", "Fathom could not complete this import: " + (last.last_error || "Check the connection and try again."), "error"));
+   }
+   const failedDownloads = status.downloads?.failed?.count || 0;
+   const pendingDownloads = status.downloads?.pending?.count || 0;
+   node.append(el("p", "Recording downloads: " + (status.downloadRecordings ? "On" : "Off") + (pendingDownloads ? " · " + pendingDownloads + " pending" : "") + (failedDownloads ? " · " + failedDownloads + " failed; transcripts remain imported" : "")));
+   actions(node,
+    button("Sync now", async () => { const run = await api("fathom/sync"); message("Fathom sync queued. Follow progress in Activity."); await load("activity"); return run; }, true),
+    ...(failedDownloads ? [button("Review failed recordings", async () => { await load("activity"); message("Retry each Fathom recording download in Activity. Imported transcripts remain available."); })] : []),
+    button(status.schedule?.enabled ? "Turn daily sync off" : "Turn daily sync on", async () => { await api("fathom/settings", { dailySync: !status.schedule?.enabled }); await load("connections"); }),
+    button(status.downloadRecordings ? "Turn recording downloads off" : "Turn recording downloads on", async () => { await api("fathom/settings", { downloadRecordings: !status.downloadRecordings }); await load("connections"); }),
+    button("Disconnect", async () => { if (!await confirmChange("Disconnect Fathom?", "Manas removes the Fathom key from macOS Keychain and cancels future sync work. Imported meetings and recordings stay in your library.")) return; await api("fathom/disconnect"); await load("connections"); }, false));
+  } else {
+   node.append(el("p", status.credentialState === "unsupported" ? "Saving Fathom credentials requires macOS Keychain, which is unavailable on this installation." : status.credentialState === "needs_attention" ? "Manas cannot read the saved key from macOS Keychain. Unlock the login Keychain, then reconnect." : "Not connected. Create a personal API key in Fathom, then validate it here."));
+  }
+  parent.append(node);
+  if (!status.connected) {
+   const connectForm = form(parent, "Connect Fathom", "Save key and start selected work", (formNode) => {
+    formNode.append(el("p", "The key is checked with Fathom before it is saved in macOS Keychain. Preview the first page of meetings before starting the import."));
+    const apiKey = field(formNode, "apiKey", "Fathom personal API key", "password");
+    const preview = el("p", "Meeting preview not run yet.", "muted"); formNode.append(preview);
+    const previewActions = el("div", undefined, "actions");
+    previewActions.append(button("Preview meetings", async () => { if (!apiKey.value) { preview.textContent = "Enter your API key first."; return; } const result = await api("fathom/preview", { apiKey: apiKey.value }); markSetupProgress("reviewed"); preview.textContent = result.meetingsListed + " meetings in the first page" + (result.hasMore ? "; more meetings are available" : "."); }));
+    formNode.append(previewActions);
+    const initial = field(formNode, "initialImport", "Start the initial meeting import", "checkbox"); initial.checked = true; initial.required = false;
+    const futureSync = choice(formNode, "dailySync", "Future syncs", [["manual", "Manual sync"], ["daily", "Daily sync"]]);
+    const recordings = choice(formNode, "downloadRecordings", "Download recordings", [["off", "Off (recommended)"], ["on", "On"]]);
+    const review = el("p", "Review: initial import on · future syncs manual · recordings off", "muted"); formNode.append(review);
+    const updateReview = () => { review.textContent = "Review: initial import " + (initial.checked ? "on" : "off") + " · future syncs " + (futureSync.value === "daily" ? "daily" : "manual") + " · recordings " + (recordings.value === "on" ? "on" : "off"); };
+    initial.addEventListener("change", updateReview); futureSync.addEventListener("change", updateReview); recordings.addEventListener("change", updateReview);
+   }, async (values) => {
+    await api("fathom/connect", { apiKey: values.apiKey, initialImport: values.initialImport === "on", dailySync: values.dailySync === "daily", downloadRecordings: values.downloadRecordings === "on" }); markSetupProgress("reviewed");
+    await load("connections"); message("Fathom connected. Follow the import in Activity.");
+   });
+   if (status.credentialState === "unsupported") { const submit = connectForm.querySelector("button[type=submit]"); if (submit) submit.disabled = true; }
+  }
+ },
+ async localSources(parent, overview) {
+  const saved = overview ?? await op("local-source.list");
+  if (saved.unavailable) { parent.append(card("Local source status unavailable", "Manas could not read saved local sources right now. Refresh Connections to try again.")); return; }
+  const managed = card("Saved local sources", "Refresh a folder or imported file using the same source identity. New imports continue in Activity.");
+  if (!saved.sources.length) managed.append(el("p", "No local sources have been connected yet. Choose a folder or import a file below.", "muted"));
+  for (const source of saved.sources) {
+   const pathLabel = (path) => String(path).split(/[\\/]/).filter(Boolean).at(-1) || "selected source";
+   const names = source.kind === "folder" ? [pathLabel(source.path)] : source.filePaths.map(pathLabel);
+   const details = (source.enabled ? "Ingestion enabled" : "Ingestion paused") + " · " + (source.kind === "folder" ? "Folder" : "File import") + (names.length ? " · " + names.join(", ") : " · source path unavailable") + " · " + source.itemCount + " items · last import " + (source.lastImportedAt ? new Date(source.lastImportedAt).toLocaleString() : "not recorded");
+   const item = card(source.id, details); item.dataset.connectionId = "local:" + source.id;
+   const controls = [];
+   if (source.canSync) { const refresh = button("Refresh source", async () => {
+    const paths = source.kind === "folder" ? [source.path] : source.filePaths;
+    for (let index = 0; index < paths.length; index++) await op("local-source.enqueue", { kind: source.kind, path: paths[index], ...(source.kind === "file" ? { format: source.format } : {}), sourceId: source.id, idempotencyKey: key() });
+    await load("activity"); message("Refresh queued for " + paths.length + " local item" + (paths.length === 1 ? "" : "s") + ".");
+   }, true); refresh.disabled = !source.enabled; controls.push(refresh); }
+   else item.append(el("p", "Manas does not have the original file path for this older import. Choose the file below to import it again; the saved library item stays available.", "muted"));
+   controls.push(button(source.enabled ? "Pause ingestion" : "Resume ingestion", async () => {
+    await op("local-source.enable", { id: source.id, expectedRevision: source.revision, enabled: !source.enabled });
+    await load("connections"); message(source.enabled ? "Ingestion paused for " + source.id + "." : "Ingestion resumed for " + source.id + ".");
+   }));
+   actions(item, ...controls);
+   managed.append(item);
+  }
+  parent.append(managed);
+  const section = card("Local folders and files", "Choose a folder to keep syncing its Markdown and text files, or import a supported mail, meeting, or document file.");
+  form(section, "Connect a folder", "Sync folder", (node) => {
+   const path = field(node, "path", "Folder to sync", "text");
+   field(node, "sourceId", "Connection name", "text", "local-folder");
+   const controls = el("div", undefined, "actions"); controls.append(button("Choose folder…", async () => { const result = await api("choose-path", { kind: "folder" }); if (result.path) path.value = result.path; else message("No folder selected."); })); node.append(controls);
+  }, async (value, writeKey) => {
+   const result = await op("local-source.enqueue", { kind: "folder", path: value.path, sourceId: value.sourceId, idempotencyKey: writeKey }); markSetupProgress("reviewed");
+   await load("activity"); message("Folder sync queued. Follow its progress in Activity.");
+  });
+  form(section, "Import a file", "Import file", (node) => {
+   const path = field(node, "path", "Mail or meeting file", "text");
+   const format = choice(node, "format", "File type", [["eml", "Email (.eml)"], ["mbox", "Mailbox (.mbox)"], ["ics", "Calendar (.ics)"], ["meeting", "Meeting notes (.txt or .md)"], ["document", "Extract a document (.txt, .md, .csv, .json, .log, .pdf, .docx, .xlsx, .pptx)"]]);
+   field(node, "sourceId", "Connection name (optional)", "text", "", false);
+   const controls = el("div", undefined, "actions"); controls.append(button("Choose file…", async () => { const result = await api("choose-path", { kind: "file" }); if (result.path) path.value = result.path; else message("No file selected."); })); node.append(controls);
+   const importHelp = el("p", "Imported files are copied into the brain. Manas does not modify the original file.", "muted"); node.append(importHelp);
+   const updateImportHelp = () => { importHelp.textContent = format.value === "document" ? "Manas extracts text on your computer and adds it to your library. Files with detected credentials are blocked. The original file is unchanged." : "Imported files are copied into the brain. Manas does not modify the original file."; };
+   format.addEventListener("change", updateImportHelp);
+  }, async (value, writeKey) => {
+   const result = await op("local-source.enqueue", { kind: "file", path: value.path, format: value.format, ...(value.sourceId ? { sourceId: value.sourceId } : {}), idempotencyKey: writeKey }); markSetupProgress("reviewed");
+   await load("activity"); message("File import queued. Follow its progress in Activity.");
+  });
+  form(section, "Import ChatGPT or Claude export", "Import conversations", (node) => {
+   const file = field(node, "file", "Export file (.zip or .json, up to 50 MiB)", "file"); file.accept = ".zip,.json,application/zip,application/json";
+   choice(node, "provider", "Export source", [["chatgpt", "ChatGPT"], ["claude", "Claude"]]);
+   node.append(el("p", "Manas stages the export privately, imports conversations into the active knowledge library, then removes the staged file. Your original export stays unchanged.", "muted"));
+  }, async (value) => {
+   if (!(value.file instanceof File) || !value.file.size) throw new Error("Choose a non-empty ZIP or JSON export file.");
+   await uploadExport(value.file, value.provider);
+   await load("activity"); message("Conversation import queued. Follow its progress in Activity.");
+  });
+  parent.append(section);
+ },
+ async connections(parent, current) {
+  const [overview, capabilities] = await Promise.all([api("connections/summary"), api("capabilities")]); if (!current()) return;
+  const intro = card("Your connections", "Connect a service, review its import scope, and sync when you are ready.");
+  actions(intro, button("Connect a source", () => { const section = document.getElementById("connection-catalog"); section?.scrollIntoView({ behavior: "smooth" }); }, true), button("Sync now", async () => { const result = await queueSyncAll(); message(result.queued || result.failed || result.skipped || result.resumed ? syncAllSummary(result) : "No connected sources are ready to sync. Review the connections below."); await load("activity"); }));
+  parent.append(intro);
+  const overviewCard = card("Connection overview", "A single view of connection health, recent work, imported items, and next scheduled runs.");
+  const connections = overview.connections || [];
+  const connectedCount = connections.filter((item) => item.connected).length, attentionCount = connections.filter((item) => ["needs_attention", "unavailable"].includes(item.health)).length;
+  overviewCard.append(el("p", connectedCount + " connected · " + attentionCount + " need attention · " + connections.length + " sources and providers"));
+  const healthLabels = { connected: "Connected", ready: "Ready", syncing: "Syncing", paused: "Paused", not_connected: "Not connected", needs_attention: "Needs attention", unavailable: "Unavailable" };
+  for (const item of connections) {
+   const parts = [healthLabels[item.health] || "Status unavailable"];
+   if (typeof item.importedCount === "number") parts.push(item.importedCount + " imported");
+   if (item.lastSuccessAt) parts.push("last success " + new Date(item.lastSuccessAt).toLocaleString());
+   if (item.latestWork && !["idle", "not_started", "unavailable"].includes(item.latestWork)) parts.push("latest work " + item.latestWork);
+   if (item.nextRunAt) parts.push("next run " + new Date(item.nextRunAt).toLocaleString());
+   if (item.unresolvedFailures) parts.push(item.unresolvedFailures + " need attention");
+   const row = el("div", undefined, "connection-summary-row"); row.append(el("p", item.name + " · " + parts.join(" · ")));
+   row.append(button("Review " + item.name + " connection", () => {
+    const target = Array.from(parent.querySelectorAll("[data-connection-id]")).find((node) => node.dataset.connectionId === item.id);
+    if (!target) { message("That connection detail is unavailable. Refresh the Connections screen.", true); return; }
+    target.scrollIntoView({ behavior: "smooth", block: "start" }); target.tabIndex = -1; target.focus({ preventScroll: true });
+   })); overviewCard.append(row);
+  }
+  parent.append(overviewCard);
+  const unavailable = (capabilities.actions || []).filter((item) => ["fathom.connect", "local-source.choose"].includes(item.id) && !item.available);
+  if (unavailable.length) { const limits = card("Unavailable on this installation", "Some connection actions need a platform feature."); for (const item of unavailable) limits.append(el("p", item.label + " · " + item.reason, "muted")); parent.append(limits); }
+  await render.fathom(parent, overview.details?.fathom); if (!current()) return;
+  await render.localSources(parent, overview.details?.local); if (!current()) return;
+  const google = el("section"); google.id = "connection-catalog"; google.setAttribute("aria-label", "Google sources");
+ await render.sources(google, current, overview.details?.google, capabilities); if (!current()) return; parent.append(...google.childNodes);
+  const chats = el("section"); chats.setAttribute("aria-label", "Web chat sources");
+  await render["chat-sources"](chats, current, overview.details?.chat); if (!current()) return; parent.append(...chats.childNodes);
+  const requestedConnection = new URLSearchParams(location.search).get("connection");
+  if (requestedConnection) {
+   const target = Array.from(parent.querySelectorAll("[data-connection-id]")).find((node) => node.dataset.connectionId === requestedConnection);
+   if (target) { target.tabIndex = -1; target.scrollIntoView({ block: "start" }); target.focus({ preventScroll: true }); }
+   else message("This connection is no longer available. Review the current Connections list.", true);
+  }
+ },
+ async activity(parent, current) { return render.jobs(parent, current); },
+ async sources(parent, current, connectionOverview, capabilities) {
+  const status = await api("status"); if (!current()) return;
+  if (status.sources.length) {
+   const sourceStatus = card("Canonical source freshness");
+   for (const source of status.sources) sourceStatus.append(el("p", source.type + " · " + source.documents + " documents · latest import: " + (source.lastImportedAt ? new Date(source.lastImportedAt).toLocaleString() : "unknown")));
+   parent.append(sourceStatus);
+  }
+  const setup = card("Model health", "Check provider reachability separately from a model test. Configure Answer and Search models in Settings. Keyword search works without a Search model.");
+  actions(setup,
+   button("Configure Answer and Search models", () => load("settings"), true),
+   button("Check model availability", async () => {
+    parent.querySelector(".model-health")?.remove();
+    const node = card("Provider availability"); node.classList.add("model-health"); node.setAttribute("role", "status"); node.setAttribute("aria-live", "polite"); node.setAttribute("aria-atomic", "true");
+    try {
+     const results = await api("models");
+     for (const [kind, label] of [["generation", "Answer model"], ["embedding", "Search model"]]) {
+      const configured = status.providers.find((provider) => provider.kind === kind)?.configured === true;
+      const result = results.find((entry) => entry.kind === kind);
+      let state, explanation;
+      if (!configured || !result?.model) { state = "Not configured"; explanation = "Choose an endpoint and model name in Settings."; }
+      else if (result.reachable === false && !result.inconclusive) { state = "Needs attention"; explanation = (result.error || "The endpoint did not respond.") + " Check Settings, then try again."; }
+      else { state = "Not tested"; explanation = result.inconclusive ? "This endpoint does not support a discovery check. Run the model test to check actual inference." : "The endpoint responded to discovery. Run the model test to check actual inference."; }
+      node.append(el("p", label + " · " + state)); node.append(el("p", explanation, state === "Needs attention" ? "error" : "muted"));
+     }
+    } catch (error) { node.append(el("p", "Could not check provider availability. " + error.message, "error")); }
+    parent.prepend(node);
+   }),
+   button("Test Answer and Search models", async () => {
+    parent.querySelector(".model-test")?.remove(); const node = card("Model test"); node.classList.add("model-test"); node.setAttribute("role", "status"); node.setAttribute("aria-live", "polite"); node.setAttribute("aria-atomic", "true"); parent.prepend(node);
+    const kinds = ["generation", "embedding"].filter((kind) => status.providers.find((provider) => provider.kind === kind)?.configured);
+    if (!kinds.length) node.append(el("p", "Not configured. Choose Answer or Search models in Settings. Keyword search works without a Search model."));
+    for (const kind of kinds) {
+     const label = kind === "generation" ? "Answer model" : "Search model", row = el("p", label + " · Testing"); node.append(row);
+     try { const result = await api("models/test", { kind }); row.textContent = label + " · Ready · tested in " + result.latencyMs + " ms"; }
+     catch (error) { row.textContent = label + " · Needs attention · " + error.message; row.className = "error"; }
+    }
+   }));
+  parent.append(setup);
+  form(parent, "Connect a Google source", "Select account and authorize", (node) => {
+   node.append(el("p", "Read-only access. Review the account, source, date range, and private visibility below before continuing to Google consent. Credentials stay in macOS Keychain; connecting does not start an import."));
+   const clientFile = field(node, "clientFile", "Desktop OAuth client file");
+   const chooserAvailable = (capabilities?.actions || []).find((item) => item.id === "local-source.choose")?.available === true;
+   const chooseClient = button("Choose OAuth client file…", async () => { const result = await api("choose-path", { kind: "file" }); if (result.path) clientFile.value = result.path; else message("No file selected."); });
+   chooseClient.disabled = !chooserAvailable;
+   const chooserActions = el("div", undefined, "actions"); chooserActions.append(chooseClient); node.append(chooserActions);
+   if (!chooserAvailable) node.append(el("p", "The native file chooser is unavailable on this installation. Enter the absolute path to a valid desktop OAuth client file.", "muted"));
+   const email = field(node, "email", "Google account email", "email");
+   const service = choice(node, "service", "Source", [["gmail", "Gmail"], ["calendar", "Calendar"], ["contacts", "Contacts"]]);
+   const collection = field(node, "collection", "Gmail label IDs", "text", "INBOX", false);
+   const allContacts = field(node, "allContacts", "Import all contacts", "checkbox", "on", false);
+   const groupHelp = el("p", "Enter one or more Google Contacts group IDs, separated by commas. Leave this off to import only those groups.", "muted"); node.append(groupHelp);
+   const now = new Date(), beforeDate = [now.getFullYear(), String(now.getMonth() + 1).padStart(2, "0"), String(now.getDate()).padStart(2, "0")].join("-");
+   const start = new Date(now); start.setDate(start.getDate() - 30);
+   const afterDate = [start.getFullYear(), String(start.getMonth() + 1).padStart(2, "0"), String(start.getDate()).padStart(2, "0")].join("-");
+   const after = field(node, "after", "From date (Gmail and Calendar)", "date", afterDate);
+   const before = field(node, "before", "Until date (Gmail and Calendar)", "date", beforeDate);
+   const visibility = field(node, "visibility", "Private visibility labels", "text", "private");
+   const review = el("p", undefined, "muted"); review.setAttribute("role", "status"); review.setAttribute("aria-live", "polite"); review.setAttribute("aria-atomic", "true"); node.append(el("h3", "Consent review"), review);
+   const updateReview = () => {
+    const sourceName = { gmail: "Gmail", calendar: "Google Calendar", contacts: "Google Contacts" }[service.value];
+    const scope = service.value === "gmail" ? "Labels: " + (labels(collection.value).join(", ") || "none selected") : service.value === "calendar" ? "Calendar: " + (collection.value.trim() || "none selected") : allContacts.checked ? "All contacts" : "Contact groups: " + (labels(collection.value).join(", ") || "none selected");
+    const dateRange = service.value === "contacts" ? "" : " · Dates: " + (after.value || "not set") + " through " + (before.value || "not set");
+    const account = email.value.trim() || "Google account not entered";
+    const visibilitySummary = labels(visibility.value).join(", ") || "none selected";
+    review.textContent = account + " · Read-only " + sourceName + " · " + scope + dateRange + " · Private visibility: " + visibilitySummary + " · No import starts until you choose Sync now.";
+    collection.parentElement.querySelector("label").textContent = service.value === "gmail" ? "Gmail label IDs" : service.value === "calendar" ? "Calendar ID" : "Contacts group IDs";
+    const contacts = service.value === "contacts";
+    allContacts.parentElement.hidden = !contacts;
+    groupHelp.hidden = !contacts;
+    after.parentElement.hidden = contacts; before.parentElement.hidden = contacts;
+    collection.required = service.value !== "contacts" || !allContacts.checked;
+    collection.disabled = contacts && allContacts.checked;
+   };
+   for (const input of [email, service, collection, allContacts, after, before, visibility]) input.addEventListener("input", updateReview);
+   service.addEventListener("change", () => { collection.value = service.value === "gmail" ? "INBOX" : service.value === "calendar" ? "primary" : ""; updateReview(); }); allContacts.addEventListener("change", updateReview); updateReview();
+  }, async (value, writeKey) => {
+   const common = { service: value.service, visibility: labels(value.visibility) }; let boundary;
+   if (value.service === "gmail") boundary = { ...common, labelIds: labels(value.collection), after: new Date(value.after).toISOString(), before: new Date(value.before).toISOString(), includeSpamTrash: false };
+   else if (value.service === "calendar") boundary = { ...common, calendarId: value.collection, timeMin: new Date(value.after).toISOString(), timeMax: new Date(value.before).toISOString() };
+   else boundary = { ...common, groupIds: value.allContacts === "on" ? [] : labels(value.collection), allContacts: value.allContacts === "on" };
+   if (value.service !== "contacts" && Date.parse(value.before) <= Date.parse(value.after)) throw new Error("Choose an end date after the start date.");
+   await op("google.accounts.connect", { clientFile: value.clientFile, email: value.email, boundaries: [boundary] }); markSetupProgress("reviewed"); await load(); message("Account consent and source selection saved.");
+  });
+  const data = connectionOverview ?? await op("google.sources.status"); if (!current()) return;
+  if (data.unavailable) { parent.append(card("Google source status unavailable", "Manas could not read Google connections right now. Other connection status remains available.")); return; }
+  for (const item of data.sources) {
+   const connected = item.accountConnected !== false;
+   const node = card(item.boundary.accountEmail + " · " + item.boundary.service); node.dataset.connectionId = "google:" + item.id; node.prepend(badge(!connected ? "reconnect_required" : item.enabled ? item.phase : "disabled"));
+   node.append(el("p", connected ? "Google account connected." : "Google account disconnected. Future syncs are stopped; imported items remain in your library."));
+   node.append(el("p", "Last success: " + (item.lastSuccessAt ? new Date(item.lastSuccessAt).toLocaleString() : "Never")));
+   const schedule = item.schedule;
+   const intervals = [[3600, "Hourly"], [21600, "Every 6 hours"], [86400, "Daily"]];
+   const interval = choice(node, "syncInterval", "Scheduled sync frequency", intervals.map(([seconds, label]) => [String(seconds), label]));
+   interval.value = String(schedule?.intervalSeconds || 86400);
+   node.append(el("p", schedule?.enabled ? "Scheduled sync is on · next run " + new Date(schedule.nextRunAt).toLocaleString() : schedule ? "Scheduled sync is paused." : "Scheduled sync is off · run manually when you choose."));
+   if (item.lastError && item.lastError !== "account_disconnected") node.append(el("p", item.lastError)); detail(node, item);
+   const scheduleButton = button(schedule?.enabled ? "Save schedule" : "Schedule sync", async () => {
+    await op("google.sources.schedule", { id: item.id, expectedRevision: item.revision, intervalSeconds: Number(interval.value), enabled: true, idempotencyKey: key() });
+    await load("sources"); message("Scheduled sync saved. Check the local next-run time on this source.");
+   }); scheduleButton.disabled = !item.enabled;
+   const managementActions = connected ? [
+    Object.assign(button("Sync now", async () => { await op("google.sources.sync", { id: item.id, expectedRevision: item.revision, idempotencyKey: key() }); message("Source sync queued."); }), { disabled: !item.enabled }),
+    button(item.enabled ? "Disable ingestion" : "Enable ingestion", async () => { await op("google.sources.enable", { id: item.id, expectedRevision: item.revision, enabled: !item.enabled, idempotencyKey: key() }); await load(); }),
+    scheduleButton,
+    ...(schedule?.enabled ? [button("Pause future syncs", async () => { await op("google.sources.schedule", { id: item.id, expectedRevision: item.revision, intervalSeconds: schedule.intervalSeconds, enabled: false, idempotencyKey: key() }); await load("sources"); message("Future scheduled syncs are paused. Any running sync continues."); })] : []),
+    button("Disconnect Google account", async () => { if (!await confirmChange("Disconnect " + item.boundary.accountEmail + "?", "Manas removes this Google account credential from macOS Keychain and stops future syncs for all of its Google sources. Imported items stay in your library.")) return; await op("google.accounts.disconnect", { accountId: item.boundary.accountId, idempotencyKey: key() }); await load(); message("Google account disconnected. Imported items remain in your library."); })
+   ] : [button("Reconnect Google account", async () => {
+    const form = parent.querySelector("form"), boundary = item.boundary;
+    const set = (name, value) => { const input = form?.querySelector("[name=" + name + "]"); if (input && value !== undefined) input.value = value; };
+    set("email", boundary.accountEmail); set("service", boundary.service);
+    form?.querySelector("select[name=service]")?.dispatchEvent(new Event("change", { bubbles: true }));
+    set("collection", boundary.service === "gmail" ? boundary.labelIds.join(", ") : boundary.service === "calendar" ? boundary.calendarId : (boundary.groupIds || []).join(", "));
+    set("visibility", boundary.visibility.join(", "));
+    if (boundary.service === "contacts") { const all = form?.querySelector("input[name=allContacts]"); if (all) all.checked = boundary.allContacts; }
+    if (boundary.service === "gmail") { set("after", boundary.after.slice(0, 10)); set("before", boundary.before.slice(0, 10)); }
+    if (boundary.service === "calendar") { set("after", boundary.timeMin.slice(0, 10)); set("before", boundary.timeMax.slice(0, 10)); }
+    form?.querySelector("input[name=allContacts]")?.dispatchEvent(new Event("change", { bubbles: true }));
+    form?.scrollIntoView({ behavior: "smooth", block: "center" }); form?.querySelector("input[name=clientFile]")?.focus(); message("Choose the desktop OAuth client file and reconnect " + item.boundary.accountEmail + ". Review the source and consent before continuing.");
+   })];
+   if (!connected) scheduleButton.disabled = true;
+   actions(node, ...managementActions); parent.append(node);
+  }
+ },
+ async "chat-sources"(parent, current, connectionOverview) {
+  const providers = ["chatgpt", "claude", "grok", "cursor"];
+  const data = connectionOverview ?? await op("connectors.status"); if (!current()) return;
+  const readerSupport = (provider) => data.providerSupport?.[provider] || "not_implemented";
+  if (data.unavailable) parent.append(el("p", "Web chat connection status is unavailable right now. Other connection status remains available.", "muted"));
+  const monitorSync = async (provider, input) => {
+   const queued = await op("connectors.sync", { provider, ...input });
+   message("Chat history sync queued" + (queued.jobId ? " · job " + queued.jobId : "") + "."); await load("chat-sources");
+   for (let attempt = 0; attempt < 30 && screen === "chat-sources"; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    const status = await op("connectors.status", { provider });
+    if (screen !== "chat-sources") return;
+    const latest = status.connections[0]; await load("chat-sources");
+    if (latest && ["complete", "failed"].includes(latest.latest_run_status)) return;
+   }
+  };
+  const local = card("Local coding sessions", "Find sessions already stored on this Mac by Codex, Claude Code, Cursor, and Pi. Manas reads titles for preview, then imports through a durable local job.");
+  const results = el("div");
+  const scan = button("Scan local sessions", async () => {
+   scan.disabled = true; results.replaceChildren(el("p", "Scanning local session stores…", "muted"));
+   try {
+    const discovery = await op("local-chat.discover"); if (!current()) return;
+    results.replaceChildren();
+    for (const item of discovery.providers || []) {
+     const label = ({ codex: "Codex", claude_code: "Claude Code", cursor: "Cursor", pi: "Pi" })[item.provider] || item.provider;
+     const section = card(label);
+     section.append(el("p", item.count + " conversations found in " + item.scanned + " session files."));
+     if (item.samples?.length) {
+      const list = el("ul");
+      for (const sample of item.samples) list.append(el("li", sample.title + (sample.repository ? " · " + sample.repository : "")));
+      section.append(list);
+      if (item.count > item.samples.length) section.append(el("p", "Showing " + item.samples.length + " of " + item.count + " sessions.", "muted"));
+     }
+     if (item.warnings) section.append(el("p", item.warnings + " incomplete session record(s) will be retried on the next scan.", "muted"));
+     for (const failure of item.failures || []) section.append(el("p", failure.message, "error"));
+     if (item.count > 0) actions(section, button("Import " + item.count + " " + label + " sessions", async () => {
+      const queued = await op("local-chat.enqueue", { provider: item.provider, idempotencyKey: key() });
+      message(label + " import queued" + (queued.id ? " · job " + queued.id : "") + ". Follow progress in Activity.");
+     }));
+     results.append(section);
+    }
+   } catch (error) { results.replaceChildren(el("p", error.message || "Local session scan failed.", "error")); }
+   finally { scan.disabled = false; }
+  });
+  actions(local, scan); local.append(results); parent.append(local);
+  const intro = card("Web chat sync", "Connect in Chrome, preview history, sync now, or import older conversations. Daily sync is optional. Reader support stays disabled until signed-in acceptance verifies complete transcripts.");
+  actions(intro, ...providers.map((provider) => button("Connect " + provider, async () => { const result = await op("connectors.connect", { provider }); if (result.status === "reader_not_implemented") { message(provider + " web history reader is not implemented yet.", true); return; } message(result.status === "awaiting_sign_in" ? provider + " sign-in opened in a dedicated Chrome profile. Connection operation " + result.operationId : provider + " cannot open Chrome: " + result.status); for (let i = 0; i < 20; i++) { await new Promise((resolve) => setTimeout(resolve, 1500)); const fresh = await op("connectors.status", { provider }); if (!current()) return; if (fresh.connections[0]?.health !== "awaiting_sign_in") { await load("chat-sources"); return; } } await load("chat-sources"); })));
+  parent.append(intro);
+  for (const provider of providers) {
+   const item = data.connections.find((entry) => entry.provider === provider);
+   const node = card(provider[0].toUpperCase() + provider.slice(1)); node.dataset.connectionId = "chat:" + provider;
+   if (!item) { node.append(el("p", "Reader support: " + (readerSupport(provider) === "candidate_not_live_verified" ? "Live checks pending" : "Not implemented")), el("p", "Not connected.", "muted")); parent.append(node); continue; }
+   node.prepend(badge(item.health));
+   const runStatus = item.latest_run_status ? item.latest_run_status + " — " + (item.latest_run_listed || 0) + " listed, " + (item.latest_run_imported || 0) + " imported, " + (item.latest_run_skipped || 0) + " unchanged" : "No sync runs yet";
+   node.append(el("p", "Reader support: " + (item.readerSupport === "supported" ? "Live verified" : item.readerSupport === "candidate_not_live_verified" ? "Preview candidate; live checks pending" : "Not implemented")), el("p", "Account: " + (item.account_label || "Not verified")), el("p", "Workspace: " + (item.workspace_label || "Not selected")), el("p", "Older conversations: " + (item.backfill_cursor ? "Import in progress" : "Not imported yet") + "; latest run: " + runStatus), el("p", "Browser: " + (item.browserReady ? item.providerTabOpen ? "Connected to provider" : "Running; open the provider tab" : "Not responding")), el("p", "Last successful sync: " + (item.last_success_at ? new Date(item.last_success_at).toLocaleString() : "Never")), el("p", "Unresolved failures: " + item.unresolved_failures + (item.latest_run_error ? "; latest run: " + item.latest_run_error : "")), el("p", "Next scheduled run: " + (item.next_run_at ? new Date(item.next_run_at).toLocaleString() : "Not scheduled")));
+   if (Array.isArray(item.unresolved_failure_items) && item.unresolved_failure_items.length) {
+    const failures = el("ul");
+    for (const failure of item.unresolved_failure_items) failures.append(el("li", (failure.title || "Untitled conversation") + " · " + failure.errorCode + (failure.retryable ? " · retry queued" : " · needs attention")));
+    node.append(failures);
+   }
+   if (item.availableWorkspaces?.length) actions(node, ...item.availableWorkspaces.map((workspace) => button("Use workspace: " + workspace.label, async () => { await op("connectors.select-workspace", { provider, workspaceId: workspace.id }); await load("chat-sources"); })));
+   const preview = button("Preview sync", async () => { const result = await op("connectors.sync", { provider, dryRun: true }); markSetupProgress("reviewed"); detail(node, result, "Sync preview"); });
+   preview.disabled = item.readerSupport === "not_implemented";
+   const syncNow = button("Sync now", async () => { await monitorSync(provider, {}); }); syncNow.disabled = item.readerSupport !== "supported";
+   const sample = button("Sample sync", async () => { await monitorSync(provider, { limit: 5 }); }); sample.disabled = item.readerSupport !== "supported";
+   const backfill = button("Import older conversations", async () => { await monitorSync(provider, { full: true }); }); backfill.disabled = item.readerSupport !== "supported";
+   const schedule = button(item.scheduled ? "Turn daily sync off" : "Enable daily sync", async () => { await op("connectors.schedule", { provider, enabled: !item.scheduled }); await load("chat-sources"); }); schedule.disabled = !item.scheduled && item.readerSupport !== "supported";
+   actions(node, preview, syncNow, sample, backfill, schedule, button("Disconnect", async () => { if (!await confirmChange("Disconnect " + provider + "?", "The managed Chrome profile will be removed. Imported conversations stay in the brain.")) return; await op("connectors.disconnect", { provider }); await load("chat-sources"); }));
+   parent.append(node);
+  }
+ },
+});

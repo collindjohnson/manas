@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { migrateWhenReady } from "./brain/mlx-migration";
 import { realpath } from "node:fs/promises";
 import { verifyAgentIntegration } from "./agent-verification";
 import { runAgentHook } from "./agent-hook-runtime";
@@ -11,14 +12,17 @@ import { activateCanonicalArchive, loadCanonicalSelection, rollbackCanonicalArch
 import { applyArchiveMigration, previewArchiveMigration, readArchiveMigration } from "./archive-migration";
 
 import { importOfficialExport } from "./imports/exports";
-import { loadConfig, type Config } from "./config";
+import { loadConfig, resolveConfigFilePath, type Config } from "./config";
 import { createBrainEngine, createBrainProviders } from "./engine";
-import { callLocalService, LocalServiceError, localServiceRegistry, startLocalService } from "./local-service";
+import { callLocalService, LOCAL_SERVICE_DISCOVERY_TIMEOUT_MS, LocalServiceError, localServiceRegistry, startLocalService } from "./local-service";
 import { installLaunchAgent } from "./launch-agent";
 import { runtimeBackupOperations } from "./runtime-backup";
+import { runLocalManagerTask } from "./local-manager";
 import { installService, previewServiceInstallation, previewServiceRemoval, serviceInstallationStatus, uninstallService } from "./service-installation";
 import { scanArchive } from "./archive";
 import { verifyArchive } from "./report";
+import { integrationCli } from "./integrations/cli";
+import { selectChatSyncAllProviders } from "./connector-cli";
 
 import { discoverLocalSources, runSync } from "./sync";
 import { indexArchive } from "./brain/indexer";
@@ -44,6 +48,10 @@ import { isCompiledExecutable } from "@manas/executable";
 import { writeScheduledSyncReceipt } from "@manas/scheduler-receipt";
 
 import { BrainRepository } from "./brain/repository";
+import { FathomClient } from "./sources/fathom";
+import { MacFathomCredentialStore } from "./sources/fathom-keychain";
+import { syncFathom, readFathomCheckpoint, readFathomStatus } from "./brain/fathom-sync";
+import { readFathomSettings, writeFathomSettings } from "./brain/fathom-settings";
 import { migrateLegacyArchive, preflightChatHistorySyncMigration } from "./migration";
 import { openPgliteBrainStore } from "./brain/store";
 import { StoreOwnedError } from "./brain/ownership";
@@ -75,6 +83,7 @@ const CATALOG_COMMANDS: Record<string, Record<string, string>> = {
  loops: { put: "loops.put", status: "loops.status", get: "loops.get", list: "loops.list" },
  execution: { start: "execution.start", status: "execution.status", list: "execution.list", cancel: "execution.cancel" },
  google: { schedule: "google.sources.schedule", connect: "google.accounts.connect", enable: "google.sources.enable", add: "google.sources.add", status: "google.sources.status", sync: "google.sources.sync" },
+ connectors: { connect: "connectors.connect", status: "connectors.status", sync: "connectors.sync", schedule: "connectors.schedule", disconnect: "connectors.disconnect" },
  entities: { put: "entities.put", resolve: "entities.resolve", reviews: "entities.reviews", review: "entities.review.resolve" },
  relationships: { put: "relationships.put", query: "relationships.query" },
  answers: { get: "answers.get", feedback: "answers.feedback", "feedback-reset": "answers.feedback.reset" },
@@ -135,6 +144,7 @@ function legacyBrainProviders(operation: string, args: string[], config: Config)
 async function executeCatalogCommandWithSignal(command: string, args: string[], config: Config, signal?: AbortSignal): Promise<unknown> {
 	const operation = command === "operation" ? args[0] : CATALOG_COMMANDS[command]?.[args[0] ?? ""];
 	if (!operation) throw new Error(`usage: ${command} <operation> --input <json> --repo <path> [--store <pglite-directory>]`);
+	if(operation.startsWith("integrations.")) throw new Error("Use the local integrations command");
 	const inputText = option(args, "--input");
 	let input: Record<string, unknown> = {};
 	if (inputText) {
@@ -143,16 +153,39 @@ async function executeCatalogCommandWithSignal(command: string, args: string[], 
 		input = parsed as Record<string, unknown>;
 	}
 	const legacyProviders = legacyBrainProviders(operation, args, config);
+	if (operation.startsWith("connectors.") && option(args, "--mcp-url")) throw Object.assign(new Error("web chat connectors are available only through the canonical local service"), { code: "local_only_operation", retryable: false, suggestedFix: "Run this connector command against the canonical local Manas service." });
 	const remoteUrl = option(args, "--mcp-url");
 	if (remoteUrl) {
 		const token = option(args, "--mcp-token") ?? process.env.MANAS_MCP_TOKEN;
 		if (!token) throw new Error("both --mcp-url and --mcp-token (or MANAS_MCP_TOKEN) are required");
 		return callMcpHttp(remoteUrl, token, operation, input);
 	}
+	const explicitStore = option(args, "--store");
+	if (explicitStore !== undefined) {
+		let matchingService = false;
+		try {
+			const status = await callLocalService(config, "service.status", {}, { timeoutMs: LOCAL_SERVICE_DISCOVERY_TIMEOUT_MS, repositoryRoot: option(args, "--repo") }) as { storePath?: unknown };
+			if (typeof status.storePath === "string") {
+				const requestedStore = await realpath(explicitStore).catch(() => resolve(explicitStore));
+				const serviceStore = await realpath(status.storePath).catch(() => resolve(status.storePath as string));
+				matchingService = requestedStore === serviceStore;
+			}
+		} catch (error) {
+			if (!(error instanceof LocalServiceError) || !["service_unavailable", "brain_mismatch"].includes(error.code)) throw error;
+		}
+		if (matchingService) {
+			if (Object.keys(legacyProviders.requested).length) await callLocalService(config, "runtime.assert-providers", legacyProviders.requested, { repositoryRoot: option(args, "--repo"), context: catalogContext(args), signal });
+			return callLocalService(config, operation, input, { repositoryRoot: option(args, "--repo"), context: catalogContext(args), signal });
+		}
+		if (operation.startsWith("connectors.")) throw Object.assign(new Error("web chat connectors require the canonical local service"), { code: "canonical_service_required", retryable: true, suggestedFix: "Run this connector command against the canonical local Manas service." });
+		return executeStandaloneCatalogCommand(operation, input, args, legacyProviders.config, signal);
+	}
 	try {
-		await callLocalService(config, "service.status", {}, { timeoutMs: 2_000, repositoryRoot: option(args, "--repo") });
+		await callLocalService(config, "service.status", {}, { timeoutMs: LOCAL_SERVICE_DISCOVERY_TIMEOUT_MS, repositoryRoot: option(args, "--repo") });
 	} catch (error) {
-		if (!(error instanceof LocalServiceError) || error.code !== "service_unavailable") throw error;
+		if (operation.startsWith("connectors.")) throw Object.assign(new Error("web chat connectors require the canonical service to be running"), { code: "canonical_service_required", retryable: true, suggestedFix: "Start the canonical Manas service for this brain, then retry the connector command." });
+		const explicitAlternateBrain = option(args, "--repo") !== undefined && error instanceof LocalServiceError && error.code === "brain_mismatch";
+		if (!(error instanceof LocalServiceError) || error.code !== "service_unavailable" && !explicitAlternateBrain) throw error;
 		return executeStandaloneCatalogCommand(operation, input, args, legacyProviders.config, signal);
 	}
 	if (Object.keys(legacyProviders.requested).length) await callLocalService(config, "runtime.assert-providers", legacyProviders.requested, { repositoryRoot: option(args, "--repo"), context: catalogContext(args), signal });
@@ -166,10 +199,11 @@ function catalogContext(args: string[]) {
 }
 
 async function executeStandaloneCatalogCommand(operation: string, input: Record<string, unknown>, args: string[], config: Config, signal?: AbortSignal): Promise<unknown> {
- const requestedRoot = option(args, "--repo") ?? process.env.MANAS_BRAIN_REPOSITORY ?? selectedCanonicalRuntime?.repositoryRoot;
- const selectedStore = selectedCanonicalRuntime && requestedRoot && await realpath(requestedRoot).catch(() => resolve(requestedRoot)) === await realpath(selectedCanonicalRuntime.repositoryRoot).catch(() => resolve(selectedCanonicalRuntime!.repositoryRoot)) ? selectedCanonicalRuntime.storePath : undefined;
- const storePath = option(args, "--store") ?? selectedStore ?? (["notes.capture", "sources.filesystem.sync", "sources.local.import"].includes(operation) ? resolve(config.stateRoot, "runtime") : undefined);
-	const hasRepository = Boolean(option(args, "--repo") || process.env.MANAS_BRAIN_REPOSITORY || selectedCanonicalRuntime);
+ const explicitStore = option(args, "--store");
+ const requestedRoot = option(args, "--repo") ?? process.env.MANAS_BRAIN_REPOSITORY ?? (explicitStore ? undefined : selectedCanonicalRuntime?.repositoryRoot);
+ const selectedStore = !explicitStore && selectedCanonicalRuntime && requestedRoot && await realpath(requestedRoot).catch(() => resolve(requestedRoot)) === await realpath(selectedCanonicalRuntime.repositoryRoot).catch(() => resolve(selectedCanonicalRuntime!.repositoryRoot)) ? selectedCanonicalRuntime.storePath : undefined;
+ const storePath = explicitStore ?? selectedStore ?? (["notes.capture", "sources.filesystem.sync", "sources.local.import"].includes(operation) ? resolve(config.stateRoot, "runtime") : undefined);
+	const hasRepository = Boolean(option(args, "--repo") || process.env.MANAS_BRAIN_REPOSITORY || selectedCanonicalRuntime && !explicitStore);
 	const repository = hasRepository ? brainRepository(args) : new BrainRepository(storePath ?? ".");
 	const engine = hasRepository ? await createBrainEngine({ repositoryRoot: repository.root, storePath, config }) : undefined;
 	const store = engine?.store ?? (storePath ? await openPgliteBrainStore(storePath) : undefined);
@@ -203,12 +237,17 @@ Commands:
   remember|recall|correct|forget --input <json> [--repo <brain> --store <state-directory>]
   memory history --input <json> [--repo <brain>]
   google connect|add|enable|status|sync|schedule --input <json>
+  integrations <drive|ga4|notion|asana|linear|github|vercel|sentry|gsc|stripe> setup|connect|discover|select|sync|schedule|status|disconnect
+  connectors connect <provider> | status [provider] | workspace <provider> <workspace-id> | sync <provider|all> [--dry-run] [--limit N] [--full] | schedule <provider> --daily|--off | disconnect <provider>
+  fathom connect [--repo <brain> --store <state-directory>] | sync [--dry-run] [--repo <brain> --store <state-directory>] | recordings enable|disable [--repo <brain> --store <state-directory>] | status|disconnect [--repo <brain> --store <state-directory>]
+  brain backfill [--batch-size <1-100>] [--repo <brain>]
   entities put|resolve|reviews --input <json>
   relationships put|query --input <json>
   questions put|get|list|refresh --input <json>
   answers get|feedback|feedback-reset --input <json>
   migration preview|resume|status|shadow|activate|rollback
   ui start|open|status|stop [--port <port>]
+  rakazo preview|enable|status|verify|approve-page|rotate-key|disable [--input <json>]
   devices peers|preview|enable|status|disable [--input <json>] [--preview]
   agents preview|install|status|uninstall codex|claude-code [--capture] [--write]
   agents verify codex|claude-code --query <visible evidence query>
@@ -326,6 +365,10 @@ function errorMessage(error: unknown): string {
 		return error.message;
 	if (typeof error === "string") return error;
 	return "request failed";
+}
+
+function fathomConnectError(code: string, message: string, retryable: boolean, suggestedFix: string) {
+	return Object.assign(new Error(message), { code, retryable, suggestedFix });
 }
 
 function failure(command: string | undefined, error: unknown): void {
@@ -508,6 +551,79 @@ async function main(): Promise<void> {
 		success("help", { usage: usage() });
 		return;
 	}
+	if (command === "integrations") {
+		const config = await loadConfig({filePath:configPath});
+		const result = await integrationCli(args.slice(1),(operation,input)=>callLocalService(config,operation,input,{context:catalogContext([]),timeoutMs:360000}));
+		success(command,result);
+		return;
+	}
+	if (command === "fathom") {
+		const subcommand = args[1];
+		const credentials = new MacFathomCredentialStore();
+		if (subcommand === "connect") {
+			rejectUnknownFlags(args.slice(2), ["--repo", "--store"]);
+			const config = await loadConfig({ filePath: configPath });
+			if (!(option(args, "--repo") && option(args, "--store"))) {
+				try { await callLocalService(config, "service.status", {}, { timeoutMs: LOCAL_SERVICE_DISCOVERY_TIMEOUT_MS, repositoryRoot: option(args, "--repo") }); }
+				catch (error) {
+					if (error instanceof LocalServiceError && error.code === "service_unavailable") throw fathomConnectError("fathom_runtime_unavailable", "Fathom connection needs the local Manas service, or both --repo and --store paths.", true, "Start the configured Manas service, or retry with --repo <brain> --store <state-directory>.");
+					throw error;
+				}
+			}
+			if (!process.stdin.isTTY || !process.stdin.setRawMode) throw new Error("fathom connect requires an interactive terminal");
+			process.stdout.write("Fathom API key: ");
+			process.stdin.setRawMode(true); process.stdin.resume();
+			let key = "";
+			try { for await (const chunk of process.stdin) { for (const byte of Buffer.from(chunk)) { if (byte === 3) throw new Error("connection cancelled"); if (byte === 13 || byte === 10) break; if (byte === 127 || byte === 8) key = key.slice(0, -1); else key += String.fromCharCode(byte); } if (key && (chunk.includes("\n") || chunk.includes("\r"))) break; } }
+			finally { process.stdin.setRawMode(false); process.stdin.pause(); process.stdout.write("\n"); }
+			key = key.trim();
+			try {
+				const result = await executeCatalogCommand("operation", ["fathom.connect", "--input", JSON.stringify({ apiKey: key, initialImport: true, dailySync: true, downloadRecordings: false }), ...args.slice(2)], config);
+				key = "";
+				success(command, result);
+				return;
+			} catch (error) {
+				if (error && typeof error === "object" && "status" in error && "retryable" in error && "code" in error) {
+					const status = Number(error.status), retryable = Boolean(error.retryable), rejected = status === 401 || status === 403 || error.code === "invalid_api_key";
+					throw fathomConnectError(rejected ? "fathom_api_key_rejected" : status === 429 ? "fathom_rate_limited" : "fathom_api_unavailable", rejected ? "Fathom rejected the API key or its meeting access." : status === 429 ? "Fathom rate limited the connection check." : "Could not validate the API key with Fathom.", retryable, rejected ? "Check the key in Fathom and confirm it has access to your meetings." : status === 429 ? "Wait briefly, then run fathom connect again." : "Check the network connection and retry fathom connect.");
+				}
+				throw error;
+			}
+		}
+		if (subcommand === "disconnect") {
+			rejectUnknownFlags(args.slice(2), ["--repo", "--store"]);
+			const config = await loadConfig({ filePath: configPath });
+			const result = await executeCatalogCommand("operation", ["fathom.disconnect", "--input", "{}", ...args.slice(2)], config);
+			success(command, result); return;
+		}
+		if (subcommand === "recordings") {
+			if (args[2] !== "enable" && args[2] !== "disable") throw new Error("usage: fathom recordings enable|disable [--repo <brain> --store <directory>]");
+			rejectUnknownFlags(args.slice(3), ["--repo", "--store"]);
+			const config = await loadConfig({ filePath: configPath });
+			const settings = await executeCatalogCommand("operation", ["fathom.configure", "--input", JSON.stringify({ downloadRecordings: args[2] === "enable" }), ...args.slice(3)], config);
+			success(command, settings); return;
+		}
+		if (subcommand === "status") {
+			rejectUnknownFlags(args.slice(2), ["--repo", "--store"]);
+			const config = await loadConfig({ filePath: configPath });
+			const catalog = await executeCatalogCommand("operation", ["fathom.status", "--input", "{}", ...args.slice(2)], config);
+			const checkpoint = await readFathomCheckpoint(config.archiveRoot), sync = await readFathomStatus(config.archiveRoot), settings = await readFathomSettings(config.stateRoot);
+			let connected = false; try { await credentials.get(); connected = true; } catch { connected = false; }
+			success(command, { ...catalog as object, connected, recordings: settings.downloadRecordings ? "enabled" : "disabled", checkpointPending: Boolean(checkpoint), lastSync: sync ?? null, embeddings: config.providers?.embedding ? "configured" : "unconfigured (lexical search available)" }); return;
+		}
+		if (subcommand === "sync") {
+			rejectUnknownFlags(args.slice(2), ["--dry-run", "--repo", "--store"]);
+			const config = await loadConfig({ filePath: configPath }), key = await credentials.get();
+			if (!args.includes("--dry-run")) {
+				const result = await executeCatalogCommand("operation", ["fathom.sync-now", "--input", "{}", ...args.slice(2)], config);
+				success(command, { queued: true, job: result, embeddings: config.providers?.embedding ? "queued after projection" : "unconfigured; lexical search available" }); return;
+			}
+			const repository = brainRepository(args);
+			const result = await syncFathom({ client: new FathomClient(key), repository, archiveRoot: config.archiveRoot, cursor: await readFathomCheckpoint(config.archiveRoot), dryRun: true });
+			success(command, { ...result, preview: true }); return;
+		}
+		throw new Error("usage: fathom connect [--repo <brain> --store <state-directory>]|sync [--dry-run]|recordings enable|disable|status|disconnect");
+	}
 	if (command === "setup") {
 		rejectUnknownFlags(args.slice(1), [
 			"--archive",
@@ -554,6 +670,20 @@ async function main(): Promise<void> {
 		return;
 	}
 	const config = await loadConfig({ ...(configPath ? { filePath: configPath } : {}) });
+	if (command === "local-manager") {
+		if (args[1] !== "run" || !option(args, "--task")) throw new Error("usage: local-manager run --task <task-id> [--config <path>]");
+		rejectUnknownFlags(args.slice(2), ["--task", "--config"]);
+		rejectUnexpectedArguments(args.slice(2), ["--task", "--config"]);
+		await runLocalManagerTask(config, option(args, "--task")!, {
+			callService: (operation) => callLocalService(config, operation, {}, { timeoutMs: LOCAL_SERVICE_DISCOVERY_TIMEOUT_MS }),
+			startService: async (input) => {
+				const executable = executableCommand({ execPath: process.execPath, bunPath: Bun.which("bun") ?? undefined, entrypoint: import.meta.path });
+				const child = Bun.spawn([...executable, "service", "start", "--config", input.configPath, "--repo", input.repositoryRoot, "--store", input.storePath], { stdin: "ignore", stdout: "ignore", stderr: "ignore", detached: true });
+				child.unref();
+			},
+		});
+		return;
+	}
 	if (command === "hook") {
 		let input: unknown;
 		try {
@@ -612,6 +742,13 @@ async function main(): Promise<void> {
   return;
  }
 
+ if (command === "rakazo") {
+  rejectUnknownFlags(args.slice(2), ["--input", "--json", "--config"]);
+  rejectUnexpectedArguments(args.slice(2), ["--input", "--config"]);
+  if (!["preview","enable","status","verify","approve-page","rotate-key","disable"].includes(args[1])) throw new Error("Invalid Rakazo command");
+  success(command, await callLocalService(config, "rakazo." + args[1], JSON.parse(option(args,"--input") ?? "{}")));
+  return;
+ }
  if (command === "devices") {
   const action = args[1];
   if (!["peers", "preview", "enable", "status", "disable"].includes(action ?? "")) throw new Error("usage: devices peers|status|preview|enable|disable [--input <json>] [--preview]");
@@ -641,7 +778,7 @@ async function main(): Promise<void> {
 			return;
 		}
 		if (subcommand === "status" || subcommand === "stop") {
-			success(command, await callLocalService(config, "service." + subcommand, {}, { timeoutMs: 2_000 }));
+			success(command, await callLocalService(config, "service." + subcommand, {}, { timeoutMs: LOCAL_SERVICE_DISCOVERY_TIMEOUT_MS }));
 			return;
 		}
 		if (subcommand !== "start") throw new Error("usage: service start --repo <brain> [--store <state-directory>] | status | stop");
@@ -649,7 +786,14 @@ async function main(): Promise<void> {
 		if (!repositoryRoot) throw new Error("service start requires --repo <brain>");
 		let stop!: () => void;
 		const stopped = new Promise<void>((done) => { stop = done; });
-		const service = await startLocalService({ config, repositoryRoot, storePath: option(args, "--store") ?? resolve(config.stateRoot, "runtime"), onStop: stop, onWorkerError: (error) => console.error("Manas worker:", errorMessage(error)) });
+		const serviceExecutable = executableCommand({ execPath: process.execPath, bunPath: Bun.which("bun") ?? undefined, entrypoint: import.meta.path });
+		const serviceConfigPath = await resolveConfigFilePath({ ...(configPath ? { filePath: configPath } : {}) });
+		const service = await startLocalService({ config, configFilePath: serviceConfigPath, managerExecutable: serviceExecutable, repositoryRoot, storePath: option(args, "--store") ?? resolve(config.stateRoot, "runtime"), onStop: stop, onWorkerError: (error) => console.error("Manas worker:", errorMessage(error)) });
+		let stopping = false;
+		void stopped.then(() => { stopping = true; });
+		if (serviceConfigPath) void migrateWhenReady(service.engine, serviceConfigPath, () => stopping)
+			.then(changed => { if (changed) stop(); })
+			.catch(error => console.error("MLX staging:", errorMessage(error)));
 		process.once("SIGINT", stop);
 		process.once("SIGTERM", stop);
 		try {
@@ -672,6 +816,55 @@ async function main(): Promise<void> {
 		const registry = new operationRegistryModule.OperationRegistry(); registry.register(definition);
 		success(command, await registry.execute({ scope: "admin", principal: "owner", tenantId: "local" }, definition.name, input));
 		return;
+	}
+	if (command === "connectors") {
+		const action = args[1], provider = args[2]?.startsWith("--") ? undefined : args[2];
+		if (!action || !["connect", "status", "sync", "schedule", "disconnect", "workspace"].includes(action)) throw new Error("usage: connectors connect <provider> | status [provider] | workspace <provider> <workspace-id> | sync <provider|all> [--dry-run] [--limit N] [--full] | schedule <provider> --daily|--off | disconnect <provider>");
+		const rest = args.slice(action === "workspace" ? 4 : provider ? 3 : 2);
+		rejectUnknownFlags(rest, ["--dry-run", "--limit", "--full", "--daily", "--off", "--repo", "--store", "--json"]);
+		if (action === "status") {
+			const selected = provider;
+			if (selected && rest.some((item) => !item.startsWith("--"))) throw new Error("connectors status accepts at most one provider");
+			const data = await executeCatalogCommand("connectors", ["status", ...(selected ? ["--input", JSON.stringify({ provider: selected })] : ["--input", "{}"]), ...rest], config);
+			success(command, data); return;
+		}
+		if (!provider) throw new Error(`connectors ${action} requires a provider`);
+		if (action === "workspace") {
+			const workspaceId = args[3]; if (!workspaceId || workspaceId.startsWith("--")) throw new Error("connectors workspace requires a workspace ID");
+			const data = await executeCatalogCommand("operation", ["connectors.select-workspace", "--input", JSON.stringify({ provider, workspaceId }), ...rest], config);
+			success(command, data); return;
+		}
+		if (action === "sync" && provider === "all") {
+			const rawLimit = option(rest, "--limit"), limit = rawLimit === undefined ? undefined : Number(rawLimit);
+			if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 10000)) throw new Error("--limit must be an integer between 1 and 10000");
+			const status = await executeCatalogCommand("connectors", ["status", "--input", "{}", ...rest], config);
+			const selection = selectChatSyncAllProviders(status);
+			const results: Array<Record<string, unknown>> = [];
+			for (const selected of selection.providers) {
+				try {
+					const result = await executeCatalogCommand("connectors", ["sync", "--input", JSON.stringify({ provider: selected, dryRun: rest.includes("--dry-run"), full: rest.includes("--full"), ...(limit !== undefined ? { limit } : {}) }), ...rest], config);
+					results.push({ provider: selected, ok: true, result });
+				} catch (error) {
+					const details = error as Error & { code?: unknown; retryable?: unknown; suggestedFix?: unknown };
+					results.push({ provider: selected, ok: false, error: { code: typeof details?.code === "string" ? details.code : "connector_sync_failed", message: errorMessage(error).slice(0, 300), ...(typeof details?.retryable === "boolean" ? { retryable: details.retryable } : {}), ...(typeof details?.suggestedFix === "string" ? { suggestedFix: details.suggestedFix.slice(0, 300) } : {}) } });
+				}
+			}
+			const failed = results.filter((result) => result.ok === false).length;
+			console.log(JSON.stringify({ ok: failed === 0, command, data: { results, failedProviders: failed, skippedProviders: selection.skippedProviders } }, null, 2));
+			if (failed) process.exitCode = 1;
+			return;
+		}
+		let input: Record<string, unknown> = { provider };
+		if (action === "schedule") {
+			if (rest.includes("--daily") === rest.includes("--off")) throw new Error("connectors schedule requires exactly one of --daily or --off");
+			input = { provider, enabled: rest.includes("--daily") };
+		} else if (action === "sync") {
+			const rawLimit = option(rest, "--limit"), limit = rawLimit === undefined ? undefined : Number(rawLimit);
+			if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 10000)) throw new Error("--limit must be an integer between 1 and 10000");
+			input = { provider, dryRun: rest.includes("--dry-run"), full: rest.includes("--full"), ...(limit ? { limit } : {}) };
+		} else if (rest.some((item) => !item.startsWith("--"))) throw new Error(`connectors ${action} does not accept extra arguments`);
+		const data = await executeCatalogCommand("connectors", [action, "--input", JSON.stringify(input), ...rest], config);
+		success(command, data); return;
 	}
 
 	if (["remember", "recall", "correct", "forget"].includes(command)) {
@@ -721,9 +914,14 @@ async function main(): Promise<void> {
 	}
 	if (command === "brain") {
 		const subcommand = args[1];
-		rejectUnknownFlags(args.slice(2), ["--repo", "--store", "--query", "--semantic", "--expand", "--embedding-endpoint", "--embedding-model", "--embedding-dimensions", "--reranker-endpoint", "--reranker-model", "--allow-hosted-model", "--source-path", "--source-id", "--file", "--format", "--path", "--content", "--expected-revision", "--expected-head", "--from", "--to", "--id", "--include-deleted", "--ref", "--limit", "--depth", "--retention-days", "--confirm-purge", "--schema-id", "--schema-version", "--schema-file", "--list-packs", "--candidates", "--labels", "--mcp-url", "--mcp-token"]);
+		rejectUnknownFlags(args.slice(2), ["--repo", "--store", "--query", "--semantic", "--expand", "--embedding-endpoint", "--embedding-model", "--embedding-dimensions", "--reranker-endpoint", "--reranker-model", "--allow-hosted-model", "--source-path", "--source-id", "--file", "--format", "--path", "--content", "--expected-revision", "--expected-head", "--from", "--to", "--id", "--include-deleted", "--ref", "--limit", "--depth", "--retention-days", "--confirm-purge", "--schema-id", "--schema-version", "--schema-file", "--list-packs", "--candidates", "--labels", "--mcp-url", "--mcp-token", "--batch-size"]);
 		if (option(args, "--mcp-url")) { success(command, await remoteBrainOperation(subcommand, args)); return; }
         const executeBrainOperation = (name: string, input: Record<string, unknown>) => executeCatalogCommand("operation", [name, "--input", JSON.stringify(input), ...args.slice(2)], config);
+        if(subcommand === "backfill"){
+         const size=Number(option(args,"--batch-size")??"32"); if(!Number.isInteger(size)||size<1||size>100) throw new Error("--batch-size must be an integer from 1 to 100");
+         const extra=args.slice(2).filter((value,index,values)=>value!=="--batch-size"&&values[index-1]!=="--batch-size");
+         success(command,await executeCatalogCommand("operation",["brain.backfill","--input",JSON.stringify({batchSize:size}),...extra],config)); return;
+        }
         if (subcommand === "extract") {
             const file = option(args, "--file");
             if (!file) throw new Error("usage: brain extract --file <path>");
@@ -1135,9 +1333,9 @@ async function main(): Promise<void> {
 	}
     if (command === "jobs") {
         const subcommand = args[1];
-        rejectUnknownFlags(args.slice(2), ["--store", "--limit", "--repo", "--id", "--at", "--every-seconds", "--tenant"]);
+        rejectUnknownFlags(args.slice(2), ["--store", "--limit", "--status", "--document-id", "--repo", "--id", "--at", "--every-seconds", "--tenant"]);
         const execute = (name: string, input: Record<string, unknown>) => executeCatalogCommand("operation", [name, "--input", JSON.stringify(input), ...args.slice(2)], config);
-        if (subcommand === "list") { success(command, { jobs: await execute("jobs.list", { limit: Number(option(args, "--limit") ?? "100") }) }); return; }
+        if (subcommand === "list") { success(command, { jobs: await execute("jobs.list", { limit: Number(option(args, "--limit") ?? "100"), ...(option(args, "--status") ? { status: option(args, "--status") } : {}), ...(option(args, "--document-id") ? { documentId: option(args, "--document-id") } : {}) }) }); return; }
         if (subcommand === "schedules") { success(command, { schedules: await execute("jobs.schedules", {}) }); return; }
         if (subcommand === "cancel") {
             const id = option(args, "--id");
@@ -1190,11 +1388,12 @@ async function main(): Promise<void> {
 			const port = Number(rawPort);
 			const token = process.env.MANAS_MCP_TOKEN;
 			if (!token) throw new Error("MANAS_MCP_TOKEN is required for HTTP MCP");
-			const storePath = option(args, "--store") ?? selectedCanonicalRuntime?.storePath;
 			const remoteRoot = process.env.MANAS_BRAIN_REPOSITORY ?? selectedCanonicalRuntime?.repositoryRoot;
+			const selectedForRemote = selectedCanonicalRuntime && remoteRoot && await realpath(remoteRoot).catch(() => resolve(remoteRoot)) === await realpath(selectedCanonicalRuntime.repositoryRoot).catch(() => resolve(selectedCanonicalRuntime!.repositoryRoot)) ? selectedCanonicalRuntime : undefined;
+			const storePath = option(args, "--store") ?? selectedForRemote?.storePath;
 			let proxyRegistry;
 			try { proxyRegistry = await localServiceRegistry(config, remoteRoot); }
-			catch (error) { if (!(error instanceof LocalServiceError) || error.code !== "service_unavailable") throw error; }
+			catch (error) { if (!(error instanceof LocalServiceError) || error.code !== "service_unavailable" && !(error.code === "brain_mismatch" && remoteRoot)) throw error; }
 			if (proxyRegistry) {
 				serveMcpHttp(config, {
 					port, token, scopes: mcpScopes(), operationRegistry: proxyRegistry,
@@ -1210,11 +1409,12 @@ async function main(): Promise<void> {
 		serveMcpHttp(config, { port, token, scopes: mcpScopes(), authorizeToken: store ? (candidate: string, scope: "read" | "write" | "admin", tenantId?: string) => authorizePersonalAccessToken(store, candidate, scope, tenantId ?? "local") : undefined, principalForToken: store ? (candidate: string) => identifyPersonalAccessToken(store, candidate) : undefined, authorizeOperation: store ? hostedOperationAuthorizer(store) : undefined, operationRegistry });
 			await new Promise<void>(() => undefined);
 		}
-		const storePath = option(args, "--store") ?? selectedCanonicalRuntime?.storePath;
 		const localRoot = process.env.MANAS_BRAIN_REPOSITORY ?? selectedCanonicalRuntime?.repositoryRoot;
+		const selectedForLocal = selectedCanonicalRuntime && localRoot && await realpath(localRoot).catch(() => resolve(localRoot)) === await realpath(selectedCanonicalRuntime.repositoryRoot).catch(() => resolve(selectedCanonicalRuntime!.repositoryRoot)) ? selectedCanonicalRuntime : undefined;
+		const storePath = option(args, "--store") ?? selectedForLocal?.storePath;
 		let operationRegistry;
 		try { operationRegistry = await localServiceRegistry(config, localRoot); }
-		catch (error) { if (!(error instanceof LocalServiceError) || error.code !== "service_unavailable") throw error; }
+		catch (error) { if (!(error instanceof LocalServiceError) || error.code !== "service_unavailable" && !(error.code === "brain_mismatch" && localRoot)) throw error; }
 		const engine = !operationRegistry && localRoot ? await createBrainEngine({ repositoryRoot: localRoot, storePath, config }) : undefined;
 		operationRegistry ??= engine?.operations;
 		const store = !operationRegistry && storePath ? await openPgliteBrainStore(storePath) : undefined;

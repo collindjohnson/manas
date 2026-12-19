@@ -1,0 +1,13 @@
+for (const node of document.querySelectorAll("[data-screen]")) node.addEventListener("click", () => { const next = node.dataset.screen; history.pushState({ screen: next }, "", "?screen=" + encodeURIComponent(next)); load(next, true); });
+window.addEventListener("popstate", () => load(new URLSearchParams(location.search).get("screen") || "home", true));
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && screen === "activity") scheduleActivityPoll(generation, 0); });
+$("refresh").addEventListener("click", () => load());
+$("logout").addEventListener("click", async () => { try { await api("logout"); } finally { sessionStorage.removeItem("manas-owner-csrf"); location.replace("/"); } });
+(async () => {
+ try {
+  const ticket = new URLSearchParams(location.hash.slice(1)).get("ticket"), requestedScreen = new URLSearchParams(location.search).get("screen") || "home";
+  history.replaceState(null, "", location.pathname + location.search);
+  if (ticket) { const session = await api("login", { ticket }); csrf = session.csrf; sessionStorage.setItem("manas-owner-csrf", csrf); }
+  if (csrf) { await api("status"); $("connection").textContent = "Owner workspace · local"; $("logout").hidden = false; $("refresh").hidden = false; await load(screens[requestedScreen] ? requestedScreen : "home"); }
+ } catch (error) { message(error.message, true); }
+})();

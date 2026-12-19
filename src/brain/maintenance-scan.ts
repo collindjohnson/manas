@@ -51,7 +51,7 @@ export function maintenanceScanHandler(dependencies: Dependencies) {
    let next = start, inspected = saved?.inspected ?? 0;
    let proposed = 0;
    const propose = async (kind: Proposal["kind"], sources: Reference[], evidence?: Citation[], details?: Proposal["details"], batch?: string) => { proposed++; if (!payload.dryRun) return persistMaintenanceProposal(dependencies.repository, context, kind, sources, check, evidence, details, batch); };
-   const save = async () => { await check(); await updateJobProgress(dependencies.store, job.id, dependencies.workerId, { version: 1, plan, next, inspected, remaining: plan.length - next, candidatesThisAttempt: proposed, dryRun: payload.dryRun === true, extraction: dependencies.provider ? "local-model" : "unavailable" }, job.tenantId); };
+   const save = async () => { await check(); await updateJobProgress(dependencies.store, job.id, dependencies.workerId, { version: 1, plan, next, inspected, remaining: plan.length - next, candidatesThisAttempt: proposed, dryRun: payload.dryRun === true, extraction: dependencies.provider ? "local-model" : "unavailable" }, job.tenantId, job.attempts); };
    await save();
    const deadline = Date.now() + 120000;
    while (next < plan.length && units < maximumItems && Date.now() < deadline) {

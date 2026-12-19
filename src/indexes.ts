@@ -1,4 +1,4 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { basename, dirname, join, relative, sep } from "node:path";
 import type { ArchiveDocument } from "./model";
 import { parseFrontmatter, type ArchiveScan } from "./archive";
@@ -57,6 +57,12 @@ function renderRootIndex(root: string, grouped: Map<string, ArchiveDocument[]>):
   ].join("\n");
 }
 
+async function writeIndex(path: string, content: string) {
+  try { if (await readFile(path, "utf8") === content) return; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  await writeFile(path, content, { mode: 0o600 });
+}
+
 export async function regenerateIndexes(root: string, scan: ArchiveScan): Promise<void> {
   const grouped = new Map<string, ArchiveDocument[]>();
   for (const document of scan.documents) {
@@ -69,7 +75,7 @@ export async function regenerateIndexes(root: string, scan: ArchiveScan): Promis
   for (const folder of PROVIDER_FOLDERS) {
     if (!grouped.has(folder)) continue;
     await mkdir(join(root, folder), { recursive: true, mode: 0o700 });
-    await writeFile(join(root, folder, "INDEX.md"), renderProviderIndex(root, folder, grouped.get(folder) ?? []), { mode: 0o600 });
+    await writeIndex(join(root, folder, "INDEX.md"), renderProviderIndex(root, folder, grouped.get(folder) ?? []));
   }
-  await writeFile(join(root, "INDEX.md"), renderRootIndex(root, grouped), { mode: 0o600 });
+  await writeIndex(join(root, "INDEX.md"), renderRootIndex(root, grouped));
 }

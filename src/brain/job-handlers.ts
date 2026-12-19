@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { recordJobEvent, updateJobProgress, type BrainJob } from "./jobs";
 import { assertJobBudget, IdempotencyLedger, classifyJobFailure, type JobBudget, type JobPrivacy } from "./job-policy";
 import { recordAuditEvent } from "./audit";
-import { indexBrainRepository } from "./pglite-indexer";
+import { indexBrainRepository, indexBrainRepositoryIncremental } from "./pglite-indexer";
 import { BrainRepository } from "./repository";
 import type { BrainStore } from "./store";
 import { buildTrajectory, detectAnomalies } from "./advanced";
@@ -154,7 +154,17 @@ async function executeBuiltIn(context: JobHandlerContext, type: ParityJobType, j
 	if (type === "embedding") {
 		if (!context.embeddingProvider) throw new Error("embedding job requires an embedding provider");
 		const scope = { tenantId: job.tenantId, brainId: typeof payload.brainId === "string" ? payload.brainId : "local" };
-		return { embedding: await indexLocalEmbeddings(context.store, context.embeddingProvider, typeof payload.batchSize === "number" ? payload.batchSize : 32, scope) };
+		const modelIdentity=context.embeddingProvider.model.fingerprint ?? context.embeddingProvider.model.id;
+		if (payload.modelIdentity !== undefined && payload.modelIdentity !== modelIdentity) throw new Error("embedding job model identity is stale");
+		const documentId=typeof payload.documentId === "string" ? payload.documentId : undefined;
+		if(documentId && typeof payload.contentHash === "string"){
+			const current=await context.store.query<{content_hash:string}>("SELECT content_hash FROM brain_documents WHERE id=$1 AND tenant_id=$2 AND brain_id=$3 AND deleted_at IS NULL",[documentId,scope.tenantId,scope.brainId]);
+			if(!current[0]||current[0].content_hash!==payload.contentHash)return {embedding:{skippedStale:true,documentId}};
+		}
+		let renewing:Promise<void>|undefined;
+		const checkLease=()=>renewing??=(async()=>{const live=await context.store.query("UPDATE brain_jobs SET lease_expires_at=now()+interval '60 seconds',updated_at=now() WHERE id=$1 AND tenant_id=$2 AND status='running' AND worker_id=$3 AND attempts=$4 RETURNING id",[job.id,job.tenantId,context.workerId,job.attempts]);if(!live.length)throw new Error("embedding job lease lost");})().finally(()=>{renewing=undefined;});
+		const timer=setInterval(()=>{void checkLease().catch(()=>{});},20_000);
+		try{return { embedding: await indexLocalEmbeddings(context.store, context.embeddingProvider, typeof payload.batchSize === "number" ? payload.batchSize : 32, scope, documentId, checkLease, ({ embedded, total }) => updateJobProgress(context.store, job.id, context.workerId, { phase: "Generating search embeddings", embedded, scanned: total, total }, job.tenantId, job.attempts)) };}finally{clearInterval(timer);}
 	}
 	if (type === "transcription") {
 		if (!context.transcriptionProvider || typeof payload.path !== "string" || !payload.path.trim()) throw new Error("transcription job requires a provider and path");
@@ -336,7 +346,7 @@ export class DurableJobHandlerRegistry {
 		const effectivePolicy: JobExecutionPolicy = policy ?? { privacy: this.context.privacy ?? "local", requiredAuthority: mutationJobTypes.has(type) ? "write" : "read", actor: this.context.workerId, rollbackRef: `job:${job.id}` };
 		if (!policy) assertJobBudget(effectivePolicy, { cost: typeof payloadObject(job).cost === "number" ? payloadObject(job).cost as number : 0, durationMs: typeof payloadObject(job).durationMs === "number" ? payloadObject(job).durationMs as number : 0, authority: this.context.authority ?? "admin", privacy: this.context.privacy ?? "local" });
 		const policyMetadata = { privacy: effectivePolicy.privacy, requiredAuthority: effectivePolicy.requiredAuthority ?? "read", actor: effectivePolicy.actor ?? this.context.workerId, rollbackRef: effectivePolicy.rollbackRef ?? `job:${job.id}`, ...(effectivePolicy.maxCost !== undefined ? { maxCost: effectivePolicy.maxCost } : {}), ...(effectivePolicy.maxDurationMs !== undefined ? { maxDurationMs: effectivePolicy.maxDurationMs } : {}), ...(effectivePolicy.quietHours ? { quietHours: effectivePolicy.quietHours } : {}), ...(effectivePolicy.ownedPaths ? { ownedPaths: effectivePolicy.ownedPaths } : {}), ...(effectivePolicy.managedSections ? { managedSections: effectivePolicy.managedSections } : {}) };
-		await updateJobProgress(this.context.store, job.id, this.context.workerId, { phase: "started", type, percent: 0 }, job.tenantId);
+		await updateJobProgress(this.context.store, job.id, this.context.workerId, { phase: "started", type, percent: 0 }, job.tenantId, job.attempts);
 		await recordJobEvent(this.context.store, { jobId: job.id, tenantId: job.tenantId, eventType: "started", metadata: { type, idempotencyKey: key, ...policyMetadata } });
 		const executableJob = { ...job, type, idempotencyKey: key };
 		const executionStartedAt = Date.now();
@@ -345,7 +355,10 @@ export class DurableJobHandlerRegistry {
 		else if (type === "indexing" || type === "projection-repair") {
 			const payload = payloadObject(executableJob);
 			if (typeof payload.repositoryRoot !== "string" || !payload.repositoryRoot.trim()) throw new Error(`${type} job requires repositoryRoot`);
-			result = await indexBrainRepository(this.context.store, this.context.repository ?? new BrainRepository(payload.repositoryRoot)) as unknown as Record<string, unknown>;
+			const repository = this.context.repository ?? new BrainRepository(payload.repositoryRoot);
+			const itemCount = (await repository.listPages(true)).length;
+			await updateJobProgress(this.context.store, job.id, this.context.workerId, { phase: "Updating the search index", scanned: 0, total: itemCount }, job.tenantId, job.attempts);
+			result = (type === "projection-repair" ? await indexBrainRepositoryIncremental(this.context.store, repository) : await indexBrainRepository(this.context.store, repository)) as unknown as Record<string, unknown>;
 		} else if (this.context.executors?.[type]) result = await this.context.executors[type]!(executableJob);
 		else if (this.context.onExecute) result = await this.context.onExecute(type, executableJob);
 		else {
@@ -356,7 +369,7 @@ export class DurableJobHandlerRegistry {
 		const output = result;
 		assertJobBudget(effectivePolicy, { cost: typeof output.cost === "number" ? output.cost : typeof payloadObject(job).cost === "number" ? payloadObject(job).cost as number : 0, durationMs: Date.now() - executionStartedAt, authority: this.context.authority ?? "admin", privacy: this.context.privacy ?? "local" });
 		const receipt: JobRunReceipt = { jobId: job.id, type, status: "complete", resultHash: createHash("sha256").update(JSON.stringify(output)).digest("hex") };
-		await updateJobProgress(this.context.store, job.id, this.context.workerId, { phase: "complete", type, percent: 100, resultHash: receipt.resultHash }, job.tenantId);
+		await updateJobProgress(this.context.store, job.id, this.context.workerId, { phase: "complete", type, percent: 100, resultHash: receipt.resultHash }, job.tenantId, job.attempts);
 		await recordJobEvent(this.context.store, { jobId: job.id, tenantId: job.tenantId, eventType: "complete", metadata: { type, resultHash: receipt.resultHash, degraded: receipt.degraded ?? false, dryRun: effectivePolicy.dryRun ?? false, ...(job.degradedInput ? { degradedInput: true } : {}), ...policyMetadata } });
 		await this.context.store.query("INSERT INTO brain_rollback_receipts (id, tenant_id, brain_id, run_id, target_kind, target_id, rollback_ref, metadata) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb) ON CONFLICT (id) DO NOTHING", [deterministicId(job, "rollback", 0), job.tenantId, scopedBrainId(payloadObject(job)), job.id, "job", job.id, policyMetadata.rollbackRef, JSON.stringify({ type, resultHash: receipt.resultHash, dryRun: effectivePolicy.dryRun ?? false, actor: policyMetadata.actor })]);
 		await recordAuditEvent(this.context.store, { tenantId: job.tenantId, action: effectivePolicy.dryRun ? "job.dry_run" : "job.completed", subjectId: job.id, metadata: { type, resultHash: receipt.resultHash, ...policyMetadata } });

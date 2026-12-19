@@ -10,7 +10,7 @@ const indexerModule = ["..", "src", "brain", "pglite-indexer"].join(String.fromC
 const repositoryModule = ["..", "src", "brain", "repository"].join(String.fromCharCode(47));
 const sourceHealthModule = ["..", "src", "brain", "source-health"].join(String.fromCharCode(47));
 const { openPgliteBrainStore } = await import(storeModule);
-const { chunkMarkdown, computeProjectionDelta, extractWikiLinks, indexBrainRepository, indexBrainRepositoryIncremental, indexBrainRepositoryIsolated, relatedBrainPages, rerankProjectedSearchResults, resolveBrainCitation, searchBrainRepository, searchExpandedBrainRepository, searchHybridBrainRepository, searchVerifiedHybridBrainRepository, traverseBrainGraph } = await import(indexerModule);
+const { ensureCurrentBrainProjection, chunkMarkdown, computeProjectionDelta, extractWikiLinks, indexBrainRepository, indexBrainRepositoryIncremental, indexBrainRepositoryIsolated, relatedBrainPages, rerankProjectedSearchResults, resolveBrainCitation, searchBrainRepository, searchExpandedBrainRepository, searchHybridBrainRepository, searchVerifiedHybridBrainRepository, traverseBrainGraph } = await import(indexerModule);
 const { indexLocalEmbeddings } = await import(["..", "src", "brain", "local-embeddings"].join(String.fromCharCode(47)));
 const { BrainRepository } = await import(repositoryModule);
 const { sourceHealth } = await import(sourceHealthModule);
@@ -66,6 +66,65 @@ describe("PGLite brain indexing", () => {
   } finally { await store.close(); }
  });
 
+	test("direct indexing does not rewrite unaffected chunks, models or unchanged metadata", async () => {
+		const root = await mkdtemp(join(tmpdir(), "brain-write-scope-"));
+		roots.push(root);
+		const brain = new BrainRepository(join(root, "brain"));
+		await brain.initialize();
+		await execFile("git", ["-C", brain.root, "config", "user.name", "Test"]);
+		await execFile("git", ["-C", brain.root, "config", "user.email", "test@example.invalid"]);
+		const stable = await brain.putPage("notes/stable.md", "Stable evidence.");
+		const changed = await brain.putPage("notes/changed.md", "Initial evidence.");
+		const store = await openPgliteBrainStore();
+		try {
+			await indexBrainRepository(store, brain);
+			const { brainId } = await brain.snapshot();
+			for (const id of ["a", "b"]) {
+				await indexLocalEmbeddings(store, { model: { id, dimensions: 2 }, async embed(texts: string[]) {
+					return texts.map(() => id === "a" ? [1, 0] : [0, 1]);
+				} }, 32, { tenantId: "local", brainId });
+			}
+			const versions = () => store.query(`SELECT c.id, c.xmin::text chunk, e.model_fingerprint, e.xmin::text model
+				FROM brain_chunks c JOIN brain_chunk_embeddings e ON e.chunk_id=c.id
+				WHERE c.document_id=$1 ORDER BY e.model_fingerprint`, [stable.id]);
+			const metadata = () => store.query("SELECT id, xmin::text version FROM brain_documents ORDER BY id");
+			const before = await versions(), docs = await metadata();
+			expect(before).toHaveLength(2);
+			await indexBrainRepository(store, brain);
+			expect(await versions()).toEqual(before);
+			expect(await metadata()).toEqual(docs);
+			await brain.putPage(changed.path, "Revised evidence.", changed.revision);
+			const result = await indexBrainRepository(store, brain);
+			expect(result.indexed).toBe(1);
+			expect(await versions()).toEqual(before);
+			expect(await store.query("SELECT projected_commit FROM brain_documents WHERE id=$1", [stable.id])).toEqual([{ projected_commit: result.commit }]);
+		} finally { await store.close(); }
+	}, 15000);
+ for(const [name,project] of [["direct",indexBrainRepository],["isolated",indexBrainRepositoryIsolated],["incremental",indexBrainRepositoryIncremental]] as const) test(`${name} projection retains vectors only for unchanged text in the same document and model`,async()=>{
+  const root=await mkdtemp(join(tmpdir(),"brain-vector-reuse-"));roots.push(root);
+  const brain=new BrainRepository(join(root,"brain"));await brain.initialize();
+  await execFile("git",["-C",brain.root,"config","user.name","Test"]);await execFile("git",["-C",brain.root,"config","user.email","test@example.invalid"]);
+  const original="# Changing section\n\n"+"Original evidence. ".repeat(130)+"\n\n## Stable section\n\nUnchanged business evidence.";
+  const page=await brain.putPage("notes/reuse.md",original),store=await openPgliteBrainStore();
+  try {
+   await indexBrainRepository(store,brain);const brainId=(await brain.snapshot()).brainId;
+   const embeddedTexts:string[]=[];const provider={model:{id:"model-a",fingerprint:"model-a",dimensions:2},async embed(texts:string[]){embeddedTexts.push(...texts);return texts.map(()=>[1,0]);}};
+   await indexLocalEmbeddings(store,provider,32,{tenantId:"local",brainId},page.id);
+   await indexLocalEmbeddings(store,{...provider,model:{...provider.model,id:"model-b",fingerprint:"model-b"}},32,{tenantId:"local",brainId},page.id);
+   const before=await store.query("SELECT c.text,e.model_fingerprint,e.embedding::text AS vector FROM brain_chunks c JOIN brain_chunk_embeddings e ON e.chunk_id=c.id WHERE c.document_id=$1",[page.id]);
+   await brain.putPage(page.path,original.replace("Original evidence.","Revised source evidence."),page.revision);
+   const other=await brain.putPage("notes/other.md",original);
+   await project(store,brain);
+   const after=await store.query("SELECT c.text,e.model_fingerprint,e.embedding::text AS vector FROM brain_chunks c JOIN brain_chunk_embeddings e ON e.chunk_id=c.id WHERE c.document_id=$1",[page.id]);
+   const currentChunks=await store.query("SELECT text FROM brain_chunks WHERE document_id=$1",[page.id]) as Array<{text:string}>;
+   const unchanged=before.filter((row:{text:unknown})=>currentChunks.some(c=>c.text===row.text));
+   expect(unchanged.length).toBeGreaterThan(0);expect(after).toEqual(expect.arrayContaining(unchanged));expect(after).toHaveLength(unchanged.length);
+   expect(await store.query("SELECT e.chunk_id FROM brain_chunk_embeddings e JOIN brain_chunks c ON c.id=e.chunk_id WHERE c.document_id=$1",[other.id])).toEqual([]);
+   embeddedTexts.length=0;await indexLocalEmbeddings(store,provider,32,{tenantId:"local",brainId},page.id);
+   expect(embeddedTexts.length).toBe(currentChunks.length-unchanged.filter((r:{model_fingerprint:unknown})=>r.model_fingerprint==="model-a").length);
+   expect(embeddedTexts.every(text=>!unchanged.some((r:{text:unknown})=>r.text===text))).toBe(true);
+  } finally {await store.close();}
+ },15_000);
 	test("computes a deterministic commit-range projection delta", () => {
 		const previous = [{ id: "a", path: "a.md", contentHash: "one", revision: "1" }, { id: "b", path: "b.md", contentHash: "two", revision: "1" }, { id: "c", path: "c.md", contentHash: "three", revision: "1" }];
 		const target = [{ id: "a", path: "renamed.md", contentHash: "one", revision: "1" }, { id: "b", path: "b.md", contentHash: "new", revision: "2" }, { id: "c", path: "c.md", contentHash: "three", revision: "1", accessLabels: ["team"] }, { id: "d", path: "d.md", contentHash: "four", revision: "1" }];
@@ -176,6 +235,10 @@ describe("PGLite brain indexing", () => {
 			await expect(indexBrainRepositoryIsolated(store, brokenRepository)).rejects.toThrow("content hash mismatch");
 			expect(await store.query("SELECT git_commit FROM brain_active_projection_runs WHERE brain_id = $1", [brainId])).toEqual(activeBeforeFailure);
 			expect((await store.query("SELECT status FROM brain_projection_runs WHERE status = 'failed'")).length).toBe(1);
+			await expect(indexBrainRepositoryIsolated(store, brokenRepository)).rejects.toThrow("content hash mismatch");
+			const recovered = await indexBrainRepositoryIsolated(store, { snapshot: brokenRepository.snapshot, readPage: async (_snapshot: unknown, id: string) => brain.readPage(brokenSnapshot, id) });
+			expect(recovered.commit).toBe("broken-commit");
+			expect((await store.query("SELECT status FROM brain_projection_runs WHERE git_commit='broken-commit'"))).toMatchObject([{status:"complete"}]);
 		} finally { await store.close(); }
 	});
 
@@ -200,6 +263,64 @@ describe("PGLite brain indexing", () => {
 			expect(await store.query("SELECT source_metadata, projected_commit FROM brain_documents WHERE path = 'notes/schema-context.md'")).toMatchObject([{ source_metadata: { schemaPack: { id: "legacy", version: "1" } }, projected_commit: switched.commit }]);
 			expect(await store.query("SELECT metadata FROM brain_graph_nodes WHERE label = 'notes/schema-context.md'")).toMatchObject([{ metadata: { schemaPack: { id: "legacy", version: "1" } } }]);
 		} finally { await store.close(); }
+	});
+
+	test("keeps the active keyword projection searchable between bounded staging batches", async () => {
+		const root = await mkdtemp(join(tmpdir(), "brain-pglite-yielding-projection-"));
+		roots.push(root);
+		const brain = new BrainRepository(join(root, "brain"));
+		await brain.initialize();
+		await execFile("git", ["-C", brain.root, "config", "user.name", "Test"]);
+		await execFile("git", ["-C", brain.root, "config", "user.email", "test@example.invalid"]);
+		const firstPage = await brain.putPage("notes/first.md", "Baseline searchable projection.");
+		await brain.putPage("notes/second.md", "Another baseline page.", undefined, undefined, firstPage.commit);
+		const store = await openPgliteBrainStore();
+		let resume = () => {}, indexing: Promise<unknown> | undefined;
+		try {
+			const initial = await indexBrainRepositoryIncremental(store, brain);
+			await brain.putPage("notes/first.md", "Updated searchable projection.", firstPage.revision, initial.commit);
+   const {enqueueJob}=await import(["..","src","brain","jobs"].join(String.fromCharCode(47)));
+   const background=await enqueueJob(store,{type:"brain-backfill",payload:{repositoryRoot:brain.root},idempotencyKey:"background-projection"});
+   await store.query("UPDATE brain_jobs SET status='running',worker_id='background-test',lease_expires_at=now()+interval '60 seconds' WHERE id=$1",[background.id]);
+   await ensureCurrentBrainProjection(store,brain,{allowInFlight:true});
+   expect(await store.query("SELECT git_commit FROM brain_active_projection_runs")).toEqual([{git_commit:initial.commit}]);
+   expect(await searchVerifiedHybridBrainRepository(store,brain,"another baseline",{mode:"keyword"})).toMatchObject([{path:"notes/second.md"}]);
+
+			let firstBatch!: () => void;
+			const gate = new Promise<void>((resolve) => { resume = resolve; });
+			const staged = new Promise<void>((resolve) => { firstBatch = resolve; });
+			const baseTransaction = store.transaction.bind(store);
+			let transactionCount = 0;
+			const yieldingStore = new Proxy(store, {
+				get(target, property) {
+					if (property === "transaction") return async (action: (transaction: unknown) => Promise<unknown>) => {
+						const result = await baseTransaction(action as Parameters<typeof store.transaction>[0]);
+						transactionCount += 1;
+						if (transactionCount === 3) { firstBatch(); await gate; } // Pause after both bounded staging batches, before activation.
+						return result;
+					};
+					const value = Reflect.get(target, property, target);
+					return typeof value === "function" ? value.bind(target) : value;
+				},
+			}) as typeof store;
+			indexing = indexBrainRepositoryIncremental(yieldingStore, brain, { fromCommit: initial.commit, stagingBatchSize: 1 });
+			await staged;
+			try {
+				const currentRun = await store.query("SELECT id FROM brain_projection_runs WHERE tenant_id='local' AND brain_id=$1 AND status='running' ORDER BY started_at DESC LIMIT 1", [(await brain.snapshot()).brainId]);
+				const stagedPages = await store.query("SELECT count(*)::int AS count FROM brain_projection_documents WHERE run_id=$1", [currentRun[0]!.id]);
+				expect(stagedPages[0]!.count).toBe(2);
+    // Only the changed note needs staged chunks; the other note reuses its active chunks.
+    expect(await store.query("SELECT count(*)::int AS count FROM brain_projection_chunks WHERE run_id=$1", [currentRun[0]!.id])).toEqual([{count:1}]);
+				await Promise.race([ensureCurrentBrainProjection(yieldingStore,brain,{allowInFlight:true}),new Promise((_,reject)=>setTimeout(()=>reject(new Error("search waited for an active projection")),5000))]);
+				expect(await searchBrainRepository(store, "baseline searchable")).toMatchObject([{ path: "notes/first.md" }]);
+				expect(await searchVerifiedHybridBrainRepository(store,brain,"another baseline",{mode:"keyword"})).toMatchObject([{path:"notes/second.md"}]);
+				expect(await searchVerifiedHybridBrainRepository(store,brain,"baseline searchable",{mode:"keyword"})).toEqual([]);
+			} finally { resume(); }
+			await indexing;
+			expect(await searchBrainRepository(store, "updated searchable")).toMatchObject([{ path: "notes/first.md" }]);
+   for (const table of ["brain_projection_chunks", "brain_projection_links", "brain_projection_documents"]) expect(await store.query("SELECT count(*)::int AS count FROM " + table)).toEqual([{count:0}]);
+   expect(await store.query("SELECT count(*)::int AS count FROM brain_projection_runs WHERE status='complete'")).toEqual([{count:2}]);
+		} finally { resume(); await indexing?.catch(() => undefined); await store.close(); }
 	});
 
 	test("incrementally applies moves, metadata, tombstones, restores, and graph invalidation", async () => {
@@ -259,4 +380,43 @@ test("verified retrieval suppresses Git withdrawals and permission changes befor
   await indexBrainRepository(store, brain);
   expect(await searchVerifiedHybridBrainRepository(store, brain, "telescope")).toEqual([]);
  } finally { await store.close(); }
+});
+
+test("projection indexes legacy NUL characters while preserving canonical bytes and valid citations",async()=>{
+ const root=await mkdtemp(join(tmpdir(),"brain-null-projection-"));roots.push(root);
+ const brain=new BrainRepository(join(root,"brain"));await brain.initialize();
+ const text="Searchable legacy evidence before "+String.fromCharCode(0)+" and after.";
+ const page=await brain.putPage("notes/legacy-null.md",text);
+ const store=await openPgliteBrainStore();
+ try {
+  await indexBrainRepositoryIncremental(store,brain);
+  const hits=await searchBrainRepository(store,"legacy evidence");expect(hits.length).toBeGreaterThan(0);
+  expect(hits[0].text).not.toContain(String.fromCharCode(0));
+  expect((await brain.getPage(page.path)).content).toBe(text);
+  expect(await resolveBrainCitation(store,brain,hits[0].citation)).toMatchObject({text:text.split("\0")[0]});
+  await indexLocalEmbeddings(store,{model:{id:"nul-model",dimensions:2},embed:async(texts:string[])=>texts.map(()=>[1,0])});
+ }finally{await store.close();}
+});
+
+test("hybrid graph expansion reuses repeated note seeds and shared related documents",async()=>{
+ const root=await mkdtemp(join(tmpdir(),"brain-search-graph-reuse-"));roots.push(root);
+ const brain=new BrainRepository(join(root,"brain"));await brain.initialize();
+ await execFile("git",["-C",brain.root,"config","user.name","Test"]);await execFile("git",["-C",brain.root,"config","user.email","test@example.invalid"]);
+ const linked=await brain.putPage("notes/related.md","Related supporting evidence.");
+ const body=Array.from({length:2},(_,i)=>"## Section "+i+"\n\n"+"quartz evidence ".repeat(180)).join("\n\n")+"\n\n[[notes/related.md]]";
+ await brain.putPage("notes/seed-a.md",body);await brain.putPage("notes/seed-b.md",body);
+ const store=await openPgliteBrainStore();
+ try{
+  await indexBrainRepository(store,brain);const brainId=(await brain.snapshot()).brainId;
+  const lexical=await searchBrainRepository(store,"quartz",20,brainId);
+  expect(lexical.slice(0,8).length).toBeGreaterThan(new Set(lexical.slice(0,8).map((r:{path:string})=>r.path)).size);
+  const reads:Array<{sql:string;parameters:unknown[]}>=[];
+  const observed={query:async(sql:string,parameters:any[]=[])=>{reads.push({sql,parameters});return store.query(sql,parameters);}} as Parameters<typeof searchHybridBrainRepository>[0];
+  const hits=await searchHybridBrainRepository(observed,"quartz",{brainId,mode:"keyword",limit:20,autocut:false});
+  const rootReads=reads.filter(r=>r.sql.startsWith("SELECT id FROM brain_documents WHERE"));
+  expect(rootReads).toHaveLength(new Set(lexical.slice(0,8).map((r:{path:string})=>r.path)).size);
+  expect(reads.filter(r=>r.sql.startsWith("SELECT c.id FROM jsonb_array_elements") && JSON.parse(String(r.parameters[0])).filter((n:{id:string})=>n.id===linked.id).length===1)).toHaveLength(1);
+  expect(hits.find((r:{path:string})=>r.path===linked.path)?.explain.graphBoost).toBe(0.025);
+  expect(hits.filter((r:{path:string})=>r.path.includes("seed-")).length).toBeGreaterThan(1);
+ }finally{await store.close();}
 });

@@ -1,0 +1,70 @@
+const el = (tag, text, cls) => { const node = document.createElement(tag); if (text !== undefined) node.textContent = text; if (cls) node.className = cls; return node; };
+function message(text, error = false) { const node = $("message"); node.textContent = text; node.className = error ? "error" : ""; node.setAttribute("role", error ? "alert" : "status"); node.setAttribute("aria-live", error ? "assertive" : "polite"); }
+function recordingTarget(recording, notePath) {
+ if (typeof recording !== "string" || !recording.trim()) return null;
+ if (/^https?:\/\//i.test(recording)) {
+  try { const url = new URL(recording); return { href: url.href, label: "Open recording" }; } catch { return null; }
+ }
+ // Open local archive links through their canonical note in Obsidian.
+ if (/^[a-z][a-z0-9+.-]*:/i.test(recording) || recording.startsWith("//") || typeof notePath !== "string" || !notePath || notePath.startsWith("/") || notePath.split("/").includes("..")) return null;
+ return { href: "obsidian://open?vault=brain&file=" + encodeURIComponent(notePath), label: "Local recording · open note" };
+}
+// End recordingTarget.
+function activityRunSummary(jobs) {
+ const outcomes = [["complete", "complete"], ["failed", "need attention"], ["cancelled", "cancelled"], ["running", "in progress"], ["pending", "queued"]]
+  .flatMap(([state, label]) => { const count = jobs.filter((job) => job.status === state).length; return count ? [count + " " + label] : []; });
+ return jobs.length + " source task" + (jobs.length === 1 ? "" : "s") + (outcomes.length ? " · " + outcomes.join(" · ") : "");
+}
+function badge(text) { const label = String(text).replace(/[_-]+/g, " "); return el("span", label, "badge " + String(text).replace(/[^a-z]/g, "")); }
+function friendlySource(type) { const value = String(type || ""); if (value.startsWith("fathom:")) return "Fathom meetings"; if (value.startsWith("google:")) return "Google"; if (value === "manas-conversation") return "Imported conversations"; if (value.startsWith("chatgpt")) return "ChatGPT"; if (value.startsWith("claude")) return "Claude"; if (value.startsWith("codex")) return "Codex"; if (value.startsWith("cursor")) return "Cursor"; if (value === "manual") return "Notes"; return value.replace(/[_-]+/g, " "); }
+function filterLibraryPages(pages, query, source) {
+ const needle = String(query || "").trim().toLocaleLowerCase();
+ return pages.filter((page) => {
+  const sourceName = friendlySource(page.source?.type);
+  if (source && sourceName !== source) return false;
+  const searchable = [page.path, sourceName, page.source?.externalId, page.source?.title].filter((value) => typeof value === "string").join(" ").toLocaleLowerCase();
+  return !needle || searchable.includes(needle);
+ });
+}
+function friendlyJob(type) { return ({ "fathom-source-sync": "Fathom meeting import", "fathom-recording-download": "Fathom recording download", "google-source-sync": "Google source sync", "chat-source-sync": "Web chat sync", "local-source-sync": "Local folder, file, or conversation import", "local-chat-sync": "Local coding-session import", indexing: "Search update", projection: "Search update", embedding: "Search model update", "brain-backfill": "Content labeling", "topic-labeling": "Content labeling", "pinned-answer-refresh": "Pinned answer refresh", "reminder-delivery": "Local reminder" })[type] || "Background work"; }
+function detail(parent, value, title = "Technical details") { const node = el("details"); node.append(el("summary", title), el("pre", JSON.stringify(value, null, 2))); parent.append(node); }
+function card(title, description) { const node = el("article", undefined, "card"); node.append(el("h2", title)); if (description) node.append(el("p", description, "muted")); return node; }
+function button(text, action, primary = false) {
+ const node = el("button", text, primary ? "primary" : "");
+ node.type = "button";
+ node.addEventListener("click", async () => { node.disabled = true; try { await action(); } catch (error) { message(error.message, true); } finally { node.disabled = false; } });
+ return node;
+}
+function actions(parent, ...nodes) { const row = el("div", undefined, "actions"); row.append(...nodes); parent.append(row); }
+function field(form, name, label, type = "text", value = "", required = true) {
+ const id = "field-" + key(), wrapper = el("div"), title = el("label", label); title.htmlFor = id;
+ const input = el(type === "textarea" ? "textarea" : "input"); if (type !== "textarea") input.type = type;
+ input.id = id; input.name = name; input.value = value; input.required = required;
+ wrapper.append(title, input); form.append(wrapper); return input;
+}
+function choice(form, name, label, options) {
+ const wrapper = el("div"), title = el("label", label), select = el("select"), id = "field-" + key(); select.id = id; select.name = name; title.htmlFor = id;
+ for (const [value, text] of options) { const option = el("option", text); option.value = value; select.append(option); }
+ wrapper.append(title, select); form.append(wrapper); return select;
+}
+function form(parent, title, submitLabel, configure, submit) {
+ const section = card(title), node = el("form"); configure(node); const send = el("button", submitLabel, "primary"); send.type = "submit"; const row = el("div", undefined, "actions"); row.append(send); node.append(row);
+ let fingerprint = "", requestKey = key();
+ node.addEventListener("submit", async (event) => { event.preventDefault(); send.disabled = true; message("Working…"); try { const values = Object.fromEntries(new FormData(node)), nextFingerprint = JSON.stringify(values); if (fingerprint !== nextFingerprint) { fingerprint = nextFingerprint; requestKey = key(); } await submit(values, requestKey); fingerprint = ""; requestKey = key(); } catch (error) { message(error.message, true); } finally { send.disabled = false; } }); section.append(node); parent.append(section); return section;
+}
+async function confirmChange(title, text) {
+ $("confirm-title").textContent = title; $("confirm-description").textContent = text; const dialog = $("confirm-dialog"); dialog.returnValue = ""; dialog.showModal();
+ return new Promise((resolve) => dialog.addEventListener("close", () => resolve(dialog.returnValue === "confirm"), { once: true }));
+}
+function empty(parent, text) { parent.append(card("Nothing to show", text)); }
+function evidence(parent, items) {
+ for (const item of items || []) { const quote = el("blockquote", item.text || "", "excerpt"); parent.append(quote); detail(parent, item.citation || item, "Source citation"); }
+}
+function answerFeedbackControls(parent, answerId) {
+ const section = el("section"); section.setAttribute("aria-label", "Answer feedback");
+ const status = el("p", "Was this answer helpful?", "muted"); status.setAttribute("role", "status"); status.setAttribute("aria-live", "polite");
+ const controls = el("div", undefined, "actions"); section.append(status, controls); parent.append(section);
+ const save = async (rating) => { await op("answers.feedback.reset", { answerId }); await op("answers.feedback", { answerId, rating, idempotencyKey: key() }); status.textContent = "Feedback saved. It does not change search ranking."; controls.replaceChildren(button("Undo feedback", async () => { await op("answers.feedback.reset", { answerId }); status.textContent = "Feedback removed."; askAgain(); })); };
+ const askAgain = () => controls.replaceChildren(button("Helpful", async () => save(1)), button("Not helpful", async () => save(-1)));
+ askAgain();
+}

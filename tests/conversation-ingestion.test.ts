@@ -46,6 +46,60 @@ test("canonical conversations retain archive IDs, update at equal timestamps, pr
   expect((await dependencies.repository.getPage(first.path))!.content).toContain("owner is Ellis");
  } finally { await dependencies.store.close(); }
 });
+test("chat updates retain business labels and mark prior classifications pending", async () => {
+ const dependencies=await fixture();
+ try {
+  const first=await ingestConversation(dependencies,owner,{conversation});
+  const page=(await dependencies.repository.getPage(first.path))!;
+  const businessLabels='["client/example-studio","company/example-agency","platform/wordpress"]';
+  const labeled='---\ntags: '+businessLabels+'\nmanas_generated_tags: '+businessLabels+'\n'+page.content.slice(4);
+  await dependencies.repository.putPage(page.path,labeled+"\nPersonal annotation.\n",page.revision,{...page.source!,provenance:{...page.source!.provenance!,metadata:{...page.source!.provenance!.metadata,topics:'["wordpress"]',businessLabels,labelingModel:"gpt-6-luna-high",labelingReasoningEffort:"high",labelingIdentity:"gpt-6-luna-high:reasoning=high",labelingSourceHash:page.source!.contentHash!,labelingStatus:"complete"}}});
+  const changed={...conversation,fingerprint:"business-update",project:"new-project",messages:[{role:"user" as const,text:"A revised WordPress task for Example Studio."}]};
+  await ingestConversation(dependencies,owner,{conversation:changed});
+  const current=(await dependencies.repository.getPage(first.path))!;
+  expect(current.source!.contentHash).not.toBe(page.source!.contentHash);
+  expect(current.source!.provenance!.metadata).toMatchObject({businessLabels,topics:'["wordpress"]',labelingModel:"gpt-6-luna-high",labelingSourceHash:page.source!.contentHash,labelingStatus:"pending",project:"new-project"});
+  for(const tag of JSON.parse(businessLabels))expect(current.content).toContain(tag);
+  expect(current.content).toContain("Personal annotation.");
+  const projected=await dependencies.store.query<{source_metadata:Record<string,unknown>}>("SELECT source_metadata FROM brain_documents WHERE id=$1",[current.id]);
+  expect(projected[0]!.source_metadata).toMatchObject({businessLabels,topics:'["wordpress"]'});
+ } finally {await dependencies.store.close();}
+});
+
+test("canonical chat ingestion queues a model and content keyed document embedding after projection", async () => {
+ const dependencies = await fixture();
+ try {
+  const embeddingProvider = { model: { id: "embeddinggemma-2:latest", fingerprint: "embeddinggemma-2:latest@768" } };
+  const result = await ingestConversation({ ...dependencies, embeddingProvider }, owner, { conversation });
+  const jobs = await dependencies.store.query<{ type: string; idempotency_key: string; payload: { documentId?: string; contentHash?: string; modelIdentity?: string } }>("SELECT type,idempotency_key,payload FROM brain_jobs WHERE type='embedding'");
+  expect(jobs).toHaveLength(1);
+  expect(jobs[0]).toMatchObject({ type: "embedding", payload: { documentId: result.documentId, modelIdentity: embeddingProvider.model.fingerprint } });
+  expect(jobs[0]!.payload.contentHash).toMatch(/^[a-f0-9]{64}$/);
+  expect(jobs[0]!.idempotency_key).toContain(result.documentId);
+  const projection=await dependencies.store.query<{id:string}>("SELECT id FROM brain_jobs WHERE type='projection'");
+  expect(projection).toHaveLength(1);
+  expect(await dependencies.store.query("SELECT dependency_ids FROM brain_jobs WHERE type='embedding'")).toEqual([{dependency_ids:[projection[0]!.id]}]);
+  await ingestConversation({ ...dependencies, embeddingProvider },owner,{conversation});
+  expect(await dependencies.store.query("SELECT id FROM brain_jobs WHERE type='embedding'")).toHaveLength(1);
+ } finally { await dependencies.store.close(); }
+});
+
+test("web conversation metadata updates frontmatter and provenance while preserving owner notes", async () => {
+ const dependencies = await fixture();
+ try {
+  const initial = { ...conversation, provider: "chatgpt" as const, webSourceUrl: "https://chatgpt.com/c/thread-a", sourceSurface: "web", connectionId: "connection-a" };
+  const first = await ingestConversation(dependencies, owner, { conversation: initial });
+  const page = (await dependencies.repository.getPage(first.path))!;
+  await dependencies.repository.putPage(first.path, page.content + "\n## Notes\nKeep this note.\n", page.revision);
+  const changed = { ...initial, title: "Updated title", webSourceUrl: "https://chatgpt.com/c/thread-a?branch=latest", fingerprint: "second" };
+  const updated = await ingestConversation(dependencies, owner, { conversation: changed });
+  const current = (await dependencies.repository.getPage(updated.path))!;
+  expect(current.content).toContain('title: "Updated title"');
+  expect(current.content).toContain('source_url: "https://chatgpt.com/c/thread-a?branch=latest"');
+  expect(current.content).toContain("Keep this note.");
+  expect(current.source?.provenance?.metadata).toMatchObject({ sourceUrl: changed.webSourceUrl, sourceSurface: "web", connectionId: "connection-a" });
+ } finally { await dependencies.store.close(); }
+});
 test("migration adoption retains nonstandard archive identity, path, visibility, frontmatter and all user edits", async () => {
  const dependencies = await fixture();
  try {
@@ -200,3 +254,55 @@ test("legacy identity lookup reuses unchanged revisions and rechecks changed dup
   await expect(ingestConversation(dependencies, owner, { conversation: incoming, dryRun: true })).rejects.toMatchObject({ code: "conversation_identity_conflict" });
  } finally { await dependencies.store.close(); }
 });
+test("normalized local, web, and consumer-import conversations become semantically searchable through automatic jobs",async()=>{
+ const dependencies=await fixture();
+ try {
+  const embeddingProvider={model:{id:"embeddinggemma-2:latest",fingerprint:"automatic-source-test",dimensions:2},async embed(texts:string[]){return texts.map(()=>[1,0]);}};
+  const {createRuntimeJobHandlers}=await import("../src/brain/runtime-jobs");
+  const {runOneJob}=await import("../src/brain/jobs");
+  const {semanticSearch}=await import("../src/brain/local-embeddings");
+  const inputs:Conversation[]=[
+   {...conversation,sourceId:"automatic-local",sourceSurface:"local"},
+   {...conversation,provider:"chatgpt",sourceId:"automatic-web",sourceSurface:"web",webSourceUrl:"https://chatgpt.com/c/automatic-web"},
+   {...conversation,provider:"claude",sourceId:"automatic-import",sourcePath:"/fixture/consumer-export.json",sourceSurface:"import"},
+  ];
+  const ids:string[]=[];
+  for(const input of inputs)ids.push((await ingestConversation({...dependencies,embeddingProvider},owner,{conversation:input})).documentId);
+  const handlers=createRuntimeJobHandlers({store:dependencies.store,repository:dependencies.repository,config:defaultConfig({}),providers:{embedding:embeddingProvider},workerId:"automatic-source-test"});
+  for(let step=0;step<20;step++)if(!await runOneJob(dependencies.store,"automatic-source-test",handlers))break;
+  const hits=await semanticSearch(dependencies.store,embeddingProvider,"Who owns Juniper?",20,{tenantId:"local",brainId:(await dependencies.repository.getIdentity()).brainId});
+  for(const id of ids)expect(hits.some(hit=>hit.document_id===id&&hit.text.includes("Juniper owner is Maya."))).toBe(true);
+  expect(await dependencies.store.query("SELECT status FROM brain_jobs WHERE type='embedding'")).toEqual(ids.map(()=>({status:"complete"})));
+ }finally{await dependencies.store.close();}
+});
+
+test("bulk keyword indexing recovers a partial batch without replaying Git writes",async()=>{
+ const {conversationBatches,ingestConversationBatch}=await import("../src/brain/conversation-ingestion");
+ const deps=await fixture();
+ try {
+  const chats=Array.from({length:23},(_,i)=>({...conversation,sourceId:"chat-"+i}));
+  const groups=Array.from(conversationBatches(chats));
+  expect(groups.map(group=>group.length)).toEqual([10,10,3]);
+  const run=async(group:Conversation[])=> {
+   const results=await ingestConversationBatch(deps,owner,group);
+   expect(results.every(r=>"result" in r)).toBe(true);
+  };
+  await run(groups[0]!);
+  const abort=new AbortController();
+  const save=deps.repository.putPage.bind(deps.repository);
+  let writes=0;
+  deps.repository.putPage=async(...args)=>{
+   const result=await save(...args);
+   if(++writes===7) abort.abort();
+   return result;
+  };
+  await expect(ingestConversationBatch(deps,{...owner,signal:abort.signal},groups[1]!)).rejects.toThrow();
+  await run(groups[1]!);
+  expect(writes).toBe(10);
+  await run(groups[2]!);
+  expect(await deps.store.query("SELECT count(*)::int n FROM brain_projection_runs WHERE status='complete'")).toEqual([{n:3}]);
+  expect(await deps.store.query("SELECT count(*)::int n FROM brain_ingestion_runs WHERE status='complete'")).toEqual([{n:23}]);
+  const partial=await ingestConversationBatch(deps,owner,[{...conversation,sourceId:"good-one"},{},{...conversation,sourceId:"good-two"}]);
+  expect(partial.map(r=>"result" in r)).toEqual([true,false,true]);
+ } finally {await deps.store.close();}
+},30000);

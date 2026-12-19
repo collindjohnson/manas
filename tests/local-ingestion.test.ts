@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, mkdir, rm, writeFile, utimes } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, writeFile, utimes, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFile as callback } from "node:child_process";
@@ -36,6 +36,17 @@ test("local sources retain IDs, durable fingerprint cursors and Notes across ret
   const input = { path: f.source };
   let registry = createFullOperationRegistry({ repository: f.repository, store });
   expect(await registry.execute(owner, "sources.filesystem.sync", input)).toMatchObject({ created: 0 });
+  const listed = await registry.execute(owner, "local-source.list", {}) as { sources: Array<{ id: string; revision: string; enabled: boolean }> };
+  const sourceRevision = listed.sources[0]!.revision;
+  expect(listed).toMatchObject({ sources: [expect.objectContaining({ id: "filesystem", kind: "folder", path: await realpath(f.source), canSync: true, enabled: true })] });
+  const paused = await registry.execute(owner, "local-source.enable", { id: "filesystem", expectedRevision: sourceRevision, enabled: false });
+  expect(paused).toMatchObject({ id: "filesystem", enabled: false });
+  await expect(registry.execute(owner, "local-source.enable", { id: "filesystem", expectedRevision: sourceRevision, enabled: true })).rejects.toMatchObject({ code: "revision_conflict" });
+  await expect(registry.execute(owner, "local-source.enqueue", { kind: "folder", path: f.source, sourceId: "filesystem", idempotencyKey: "paused-local-source" })).rejects.toMatchObject({ code: "local_source_paused" });
+  expect(await registry.execute(owner, "sources.filesystem.sync", input)).toMatchObject({ created: 0 });
+  expect(await registry.execute(owner, "local-source.list", {})).toMatchObject({ sources: [expect.objectContaining({ id: "filesystem", enabled: false })] });
+  const pausedAgain = await registry.execute(owner, "local-source.list", {}) as { sources: Array<{ id: string; revision: string; enabled: boolean }> };
+  expect(await registry.execute(owner, "local-source.enable", { id: "filesystem", expectedRevision: pausedAgain.sources[0]!.revision, enabled: true })).toMatchObject({ enabled: true });
   expect((await f.repository.listPages())[0]!.id).toBe(prior.id);
   expect((await f.repository.getPage(prior.path))!.content).toContain("Owner note stays.");
   const head = await f.repository.head();
@@ -101,5 +112,42 @@ test("imports are additive deliveries and local ingestion rejects restricted own
   const other = join(f.root, "other");
   await mkdir(other);
   await expect(registry.execute(owner, "sources.filesystem.sync", { path: other })).rejects.toMatchObject({ code: "source_binding_conflict" });
+ } finally { await f.store.close(); await rm(f.root, { recursive: true, force: true }); }
+});
+
+test("local document imports extract supported files into a stable library item", async () => {
+ const f = await fixture();
+ try {
+  const file = join(f.source, "brief.pdf");
+  await writeFile(file, "%PDF-1.4\n1 0 obj\n(First document evidence)\nendobj\n%%EOF");
+  const registry = createFullOperationRegistry({ repository: f.repository, store: f.store });
+  const first = await registry.execute(owner, "sources.local.import", { path: file, format: "document", sourceId: "documents-fixture" });
+  expect(first).toMatchObject({ created: 1, updated: 0, imported: 1, sourceId: "documents-fixture" });
+  const page = (await f.repository.listPages())[0]!;
+  expect(page.path).toMatch(/^documents\/[a-f0-9]{64}\.md$/);
+  expect(page.source).toMatchObject({ type: "documents-fixture", provenance: { sourceType: "document:pdf", metadata: { extractor: "pdf" } }, extractionMetadata: { extractor: "pdf" } });
+  expect((await f.repository.getPage(page.path))?.content).toContain("First document evidence");
+  expect(await registry.execute(owner, "local-source.list", {})).toMatchObject({ sources: [{ id: "documents-fixture", kind: "file", path: await realpath(file), filePaths: [await realpath(file)], format: "document", itemCount: 1, canSync: true }] });
+  await expect(registry.execute({ ...owner, allowedAccessLabels: [] }, "local-source.list", {})).rejects.toMatchObject({ code: "owner_access_required" });
+
+  await writeFile(file, "%PDF-1.4\n1 0 obj\n(Updated document evidence)\nendobj\n%%EOF");
+  const updated = await registry.execute(owner, "sources.local.import", { path: file, format: "document", sourceId: "documents-fixture" });
+  expect(updated).toMatchObject({ created: 0, updated: 1, imported: 1, sourceId: "documents-fixture" });
+  expect((await f.repository.listPages())[0]?.path).toBe(page.path);
+  expect((await f.repository.getPage(page.path))?.content).toContain("Updated document evidence");
+
+  const unsupported = join(f.source, "payload.bin");
+  await writeFile(unsupported, new Uint8Array([1, 2, 3]));
+  await expect(registry.execute(owner, "sources.local.import", { path: unsupported, format: "document", sourceId: "documents-fixture" })).rejects.toMatchObject({ code: "invalid_format" });
+ } finally { await f.store.close(); await rm(f.root, { recursive: true, force: true }); }
+});
+
+test("owner import jobs accept the document extraction format", async () => {
+ const f = await fixture();
+ try {
+  const file = join(f.source, "notes.md"); await writeFile(file, "# Safe document\n\nLocal evidence.");
+  const registry = createFullOperationRegistry({ repository: f.repository, store: f.store });
+  const result = await registry.execute(owner, "local-source.enqueue", { kind: "file", path: file, format: "document", sourceId: "documents-fixture", idempotencyKey: "document-import-1" });
+  expect(result).toMatchObject({ type: "local-source-sync", status: "pending", payload: { kind: "file", format: "document", sourceId: "documents-fixture" } });
  } finally { await f.store.close(); await rm(f.root, { recursive: true, force: true }); }
 });

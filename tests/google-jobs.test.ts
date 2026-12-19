@@ -8,7 +8,7 @@ import { promisify } from "node:util";
 import { createHash } from "node:crypto";
 import { openPgliteBrainStore } from "../src/brain/store";
 import { BrainRepository } from "../src/brain/repository";
-import { addGoogleSource, enqueueGoogleSync, googleSourceStatus, googleSyncHandler, setGoogleSourceEnabled, scheduleGoogleSource } from "../src/brain/google-jobs";
+import { addGoogleSource, enqueueGoogleSync, googleSourceStatus, googleSyncHandler, setGoogleSourceEnabled, scheduleGoogleSource, disconnectGoogleAccount } from "../src/brain/google-jobs";
 import { claimJob, runOneJob, cancelJob, listJobs, materializeDueSchedules } from "../src/brain/jobs";
 import { indexBrainRepository } from "../src/brain/pglite-indexer";
 import type { GoogleCredential } from "../src/sources/google-oauth";
@@ -16,7 +16,7 @@ import type { GoogleBoundary } from "../src/sources/google-pages";
 const accountId = createHash("sha256").update("google:subject").digest("hex");
 const boundary: GoogleBoundary = { accountId, accountEmail: "owner@example.invalid", service: "contacts", visibility: ["personal"], groupIds: [], allContacts: true };
 const owner = { scope: "admin" as const, tenantId: "local" };
-async function fixture(action: (dependencies: { store: Awaited<ReturnType<typeof openPgliteBrainStore>>; repository: BrainRepository; credentials: { get: () => Promise<GoogleCredential>; replace: (expected: GoogleCredential, next: GoogleCredential) => Promise<void> } }) => Promise<void>) {
+async function fixture(action: (dependencies: { store: Awaited<ReturnType<typeof openPgliteBrainStore>>; repository: BrainRepository; credentials: { get: () => Promise<GoogleCredential>; replace: (expected: GoogleCredential, next: GoogleCredential) => Promise<void>; remove: (accountId: string) => Promise<void> } }) => Promise<void>) {
  const root = await mkdtemp(join(tmpdir(), "manas-google-jobs-")), store = await openPgliteBrainStore(join(root, "state")), repository = new BrainRepository(join(root, "brain"));
  try {
   await repository.initialize();
@@ -24,7 +24,7 @@ async function fixture(action: (dependencies: { store: Awaited<ReturnType<typeof
   await run("git", ["-C", repository.root, "config", "user.name", "Test"]);
   await run("git", ["-C", repository.root, "config", "user.email", "test@example.invalid"]);
   let credential: GoogleCredential = { version: 1, accountId, subject: "subject", email: boundary.accountEmail, clientId: "123-example.apps.googleusercontent.com", clientSecret: "private-client-secret", refreshToken: "private-refresh", accessToken: "private-access", expiresAt: Date.now() + 3600000, scopes: ["openid", "email", "https://www.googleapis.com/auth/contacts.readonly"] };
-  await action({ store, repository, credentials: { get: async () => structuredClone(credential), replace: async (expected, next) => { expect(credential.accessToken).toBe(expected.accessToken); credential = next; } } });
+  await action({ store, repository, credentials: { get: async () => structuredClone(credential), replace: async (expected, next) => { expect(credential.accessToken).toBe(expected.accessToken); credential = next; }, remove: async (id) => { expect(id).toBe(accountId); } } });
  } finally { await store.close(); await rm(root, { recursive: true, force: true }); }
 }
 test("Google queue atomically persists page receipts and continuation jobs and replays a post-checkpoint crash", async () => fixture(async (dependencies) => {
@@ -34,6 +34,8 @@ test("Google queue atomically persists page receipts and continuation jobs and r
  const queued = await enqueueGoogleSync(dependencies, owner, { id: source.id, expectedRevision: source.revision, idempotencyKey: "first" });
  expect(await enqueueGoogleSync(dependencies, owner, { id: source.id, expectedRevision: source.revision, idempotencyKey: "first" })).toEqual(queued);
  await expect(enqueueGoogleSync(dependencies, owner, { id: source.id, expectedRevision: source.revision, idempotencyKey: "first", maximumPages: 1 })).rejects.toMatchObject({ code: "idempotency_conflict" });
+ const activityRunId = "google-aggregate-run";
+ await dependencies.store.query("UPDATE brain_jobs SET payload=payload||jsonb_build_object('activityRunId',$2::text) WHERE tenant_id='local' AND id=$1", [queued.jobId, activityRunId]);
  let requests = 0;
  const handler = googleSyncHandler({ ...dependencies, workerId: "worker", fetcher: async (url) => {
   requests++;
@@ -45,6 +47,7 @@ test("Google queue atomically persists page receipts and continuation jobs and r
  await handler(claimed!);
  const jobs = await listJobs(dependencies.store);
  expect(jobs.filter((job) => job.type === "google-source-sync")).toHaveLength(2);
+ expect(jobs.filter((job) => job.type === "google-source-sync").every((job) => (job.payload as { activityRunId?: string }).activityRunId === activityRunId)).toBe(true);
  expect(jobs.find((job) => job.id === queued.jobId)!.progress).toMatchObject({ googleCheckpointCommitted: true, complete: false });
  await dependencies.store.query("UPDATE brain_jobs SET status='pending',worker_id=NULL,lease_expires_at=NULL WHERE id=$1", [queued.jobId]);
  const handlers = { "google-source-sync": handler, projection: async () => { await indexBrainRepository(dependencies.store, dependencies.repository); } };
@@ -90,6 +93,37 @@ test("Google catalog exposes owner-only source setup, status, and queued sync wi
  await expect(registry.execute({ ...owner, brainId: "other-brain" }, "google.sources.status", {})).rejects.toThrow("owner_access_required");
  expect(await registry.execute(owner, "google.sources.sync", { id: source.id, expectedRevision: source.revision, idempotencyKey: "catalog" })).toMatchObject({ sourceId: source.id });
  expect(await registry.execute(owner, "google.sources.enable", { id: source.id, expectedRevision: source.revision, enabled: false, idempotencyKey: "catalog-disable" })).toMatchObject({ enabled: false, replayed: false });
+}), 15000);
+
+test("Google account disconnect revokes sync work and credential access while retaining imported items", async () => fixture(async (dependencies) => {
+ const source = await addGoogleSource(dependencies, owner, boundary);
+ const secondary = await addGoogleSource(dependencies, owner, { ...boundary, groupIds: ["contactGroups/selected"], allContacts: false });
+ const scheduled = await scheduleGoogleSource(dependencies, owner, { id: source.id, expectedRevision: source.revision, intervalSeconds: 3600, enabled: true, idempotencyKey: "disconnect-schedule" });
+ await scheduleGoogleSource(dependencies, owner, { id: secondary.id, expectedRevision: secondary.revision, intervalSeconds: 3600, enabled: true, idempotencyKey: "disconnect-secondary-schedule" });
+ const queued = await enqueueGoogleSync(dependencies, owner, { id: source.id, expectedRevision: source.revision, idempotencyKey: "disconnect-work" });
+ const handler = googleSyncHandler({ ...dependencies, workerId: "worker", fetcher: async () => Response.json({ connections: [{ resourceName: "people/retained", metadata: {}, names: [{ displayName: "Retained contact" }] }], nextSyncToken: "checkpoint" }) });
+ await runOneJob(dependencies.store, "worker", { "google-source-sync": handler });
+ expect(await dependencies.repository.listPages()).toHaveLength(1);
+ // Keep a second pending job so disconnect proves it cancels queued work.
+ const pending = await enqueueGoogleSync(dependencies, owner, { id: source.id, expectedRevision: source.revision, idempotencyKey: "disconnect-pending" });
+ await expect(disconnectGoogleAccount({ ...dependencies, credentials: { ...dependencies.credentials, remove: async () => { throw new Error("simulated Keychain interruption"); } } }, owner, { accountId, idempotencyKey: "disconnect-account" })).rejects.toThrow("simulated Keychain interruption");
+ const result = await disconnectGoogleAccount({ ...dependencies, credentials: { ...dependencies.credentials, remove: async (id) => { expect(id).toBe(accountId); } } }, owner, { accountId, idempotencyKey: "disconnect-account" });
+ expect(result).toMatchObject({ disconnected: true, sourcesDisabled: 2, credentialsRemoved: true, importedContentRetained: true, replayed: false });
+ const statuses = (await googleSourceStatus(dependencies, owner)).sources;
+ const status = statuses.find((item) => item.id === source.id)!;
+ expect(status).toMatchObject({ enabled: false, accountConnected: false, lastError: "account_disconnected", schedule: { enabled: false } });
+ expect(statuses).toHaveLength(2);
+ expect(statuses.every((item) => !item.enabled && !item.accountConnected && !item.schedule?.enabled)).toBe(true);
+ const jobs = await listJobs(dependencies.store);
+ expect(jobs.find((job) => job.id === pending.jobId)!.status).toBe("cancelled");
+ expect(jobs.find((job) => job.id === queued.jobId)!.status).toBe("complete");
+ expect((await dependencies.repository.listPages())).toHaveLength(1);
+ expect(status.revision).not.toBe(source.revision);
+ await expect(setGoogleSourceEnabled(dependencies, owner, { id: source.id, expectedRevision: status.revision, enabled: true, idempotencyKey: "blocked-reenable" })).rejects.toMatchObject({ code: "google_account_reconnect_required" });
+ expect(await scheduleGoogleSource(dependencies, owner, { id: source.id, expectedRevision: status.revision, intervalSeconds: 3600, enabled: false, idempotencyKey: "pause-after-disconnect" })).toMatchObject({ enabled: false });
+ const replay = await disconnectGoogleAccount({ ...dependencies, credentials: { ...dependencies.credentials, remove: async () => { throw new Error("completed disconnect should replay without touching Keychain"); } } }, owner, { accountId, idempotencyKey: "disconnect-account" });
+ expect(replay).toMatchObject({ ...result, replayed: true });
+ expect(scheduled.enabled).toBe(true);
 }), 15000);
 
 test("Google queue honors retry delays and stops permanent credential failures", async () => fixture(async (dependencies) => {

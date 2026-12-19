@@ -1,0 +1,21 @@
+async function api(path, input = {}) {
+ const response = await fetch("/api/" + path, { method: "POST", headers: { "Content-Type": "application/json", "X-Manas-Csrf": csrf }, body: JSON.stringify(input), credentials: "same-origin" });
+ return apiResult(response);
+}
+async function apiResult(response) {
+ const result = await response.json();
+ if (!result.ok) { if (response.status === 401) { csrf = ""; sessionStorage.removeItem("manas-owner-csrf"); $("connection").textContent = "Owner sign-in required"; } throw new Error(result.error.message + " " + result.error.suggestedFix); }
+ return result.data;
+}
+async function uploadExport(file, provider) {
+ const response = await fetch("/api/import-upload", { method: "POST", headers: { "Content-Type": "application/octet-stream", "X-Manas-Csrf": csrf, "X-Manas-Import-Provider": provider, "X-Manas-Import-Filename": file.name }, body: file, credentials: "same-origin" });
+ return apiResult(response);
+}
+const op = (operation, input = {}) => api("operation", { operation, input });
+let syncAllPending = false;
+async function queueSyncAll() {
+ if (syncAllPending) return { resumed: true, queued: 0, failed: 0, skipped: 0, results: [] };
+ syncAllPending = true;
+ try { return await api("sync"); } finally { syncAllPending = false; }
+}
+function syncAllSummary(result) { return result.resumed ? "A Sync all run is already in progress. Follow it in Activity." : result.queued + " source sync" + (result.queued === 1 ? "" : "s") + " queued" + (result.failed ? "; " + result.failed + " need attention" : "") + (result.skipped ? "; " + result.skipped + " paused" : "") + "."; }

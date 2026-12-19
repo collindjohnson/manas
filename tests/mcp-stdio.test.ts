@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { MANAS_VERSION } from "@manas-version";
 import { spawn } from "node:child_process";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { advertisedTools } from "../src/mcp/server";
 import { createFullOperationRegistry } from "../src/brain/operation-catalog";
 
@@ -18,8 +21,11 @@ describe("stdio MCP shared catalog", () => {
 	});
 
 	test("implements JSON-RPC parse, notification, lifecycle, and method errors", async () => {
+		const home = await mkdtemp(join(tmpdir(), "manas-mcp-protocol-"));
+		const { MANAS_BRAIN_REPOSITORY: _repository, ...environment } = process.env;
+		try {
 		const responses = await new Promise<Array<Record<string, unknown>>>((resolve, reject) => {
-			const child = spawn(process.execPath, ["src/cli.ts", "serve"], { cwd: process.cwd(), env: process.env });
+			const child = spawn(process.execPath, ["src/cli.ts", "serve"], { cwd: process.cwd(), env: { ...environment, HOME: home, MANAS_CONFIG_FILE: undefined } });
 			let stdout = "";
 			let stderr = "";
 			child.stdout.on("data", (chunk: Buffer) => { stdout += chunk.toString(); });
@@ -36,13 +42,16 @@ describe("stdio MCP shared catalog", () => {
 		expect(responses[1]).toMatchObject({ id: 1, result: { protocolVersion: "2024-11-05", serverInfo: { name: "manas", version: MANAS_VERSION } } });
 		expect(responses[2]).toMatchObject({ id: 2, result: { tools: expect.any(Array) } });
 		expect(responses[3]).toMatchObject({ id: 3, error: { code: -32601 } });
+		} finally { await rm(home, { recursive: true, force: true }); }
 	});
 
 	test("returns an actionable configuration error for repository reads without a brain binding", async () => {
 		const { MANAS_BRAIN_REPOSITORY: _repository, ...environment } = process.env;
+		const home = await mkdtemp(join(tmpdir(), "manas-mcp-no-brain-"));
 		const tools = ["brain_status", "get_schema", "list_schema_packs", "export_brain", "list_pages", "sources_list"];
+		try {
 		const responses = await new Promise<Array<Record<string, unknown>>>((resolve, reject) => {
-			const child = spawn(process.execPath, ["src/cli.ts", "serve"], { cwd: process.cwd(), env: environment });
+			const child = spawn(process.execPath, ["src/cli.ts", "serve"], { cwd: process.cwd(), env: { ...environment, HOME: home, MANAS_CONFIG_FILE: undefined } });
 			let stdout = "";
 			let stderr = "";
 			child.stdout.on("data", (chunk: Buffer) => { stdout += chunk.toString(); });
@@ -62,6 +71,7 @@ describe("stdio MCP shared catalog", () => {
 			expect(error.message).toContain("MANAS_BRAIN_REPOSITORY");
 			expect(error.message).toContain("initialized Manas brain repository");
 		}
+		} finally { await rm(home, { recursive: true, force: true }); }
 	});
 
 	test("cancels an in-flight stdio operation with the JSON-RPC cancellation code", async () => {

@@ -1,6 +1,6 @@
 # Canonical session synchronization
 
-After explicit archive cutover, the existing `sync` and consumer-export `import chatgpt|claude` commands send each conversation through the schema-backed `sources.conversation.ingest` operation. Local adapters still discover Claude Code, Codex, Pi, Cursor, and Grok sessions. Consumer imports continue to read downloaded exports; this adds no live account access.
+After explicit archive cutover, the existing `sync` and consumer-export `import chatgpt|claude` commands use the owner-only `sources.conversation.batch` operation for groups of up to ten conversations. The client also splits large requests by size. Each conversation keeps its own Git commit and receipt. One incremental projection update makes the successful items searchable by keyword before the batch returns. The client resubmits any remaining items when the service returns a partial batch. Standalone `sources.conversation.ingest` calls still index immediately. Embeddings can finish in the background. Local adapters still discover Claude Code, Codex, Pi, Cursor, and Grok sessions. Consumer imports continue to read downloaded exports; this adds no live account access.
 
 The client connects to the authenticated local service when it is running. With the service stopped it holds one configured engine and the same exclusive operational-store lock for the batch. It never falls back to archive writes after a canonical request fails. Before cutover, legacy synchronization remains available; rollback retains that path.
 

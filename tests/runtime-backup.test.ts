@@ -70,6 +70,23 @@ test("runtime backup restores canonical history, operational receipts, withdrawa
  expect(code).toBe(0); expect(error).toBe(""); expect(output).toContain(f.page.id);
  expect((await verifyRuntimeBackup(f.destination)).id).toBe(manifest.id);
 }, 30_000);
+test("runtime backup resumes a verified partial copy at the same destination", async () => {
+ const f = await fixture(); let interrupted = false;
+ await expect(createRuntimeBackup(f.config, f, { onEntryCopied: () => { if (!interrupted) { interrupted = true; throw new Error("simulated power loss"); } } })).rejects.toThrow("simulated power loss");
+ const progressPath = join(f.root, ".backup.manas-backup-progress.json"), checkpoint = JSON.parse(await readFile(progressPath, "utf8")), checkpointId = checkpoint.manifest.id;
+ expect(checkpoint).toMatchObject({ version: 1, manifest: { version: 1 } }); expect(checkpointId).toBeString();
+ const resumed = await createRuntimeBackup(f.config, f);
+ expect(resumed.id).toBe(checkpointId);
+ expect((await verifyRuntimeBackup(f.destination)).id).toBe(resumed.id);
+ await expect(readFile(progressPath, "utf8")).rejects.toThrow();
+});
+test("runtime backup preserves an interrupted copy when its sources have changed", async () => {
+ const f = await fixture(); let interrupted = false;
+ await expect(createRuntimeBackup(f.config, f, { onEntryCopied: () => { if (!interrupted) { interrupted = true; throw new Error("simulated process exit"); } } })).rejects.toThrow("simulated process exit");
+ await f.repository.putPage("notes/changed.md", "This source changed after backup interruption.");
+ await expect(createRuntimeBackup(f.config, f)).rejects.toMatchObject({ code: "backup_source_changed" });
+ expect(await readFile(join(f.root, ".backup.manas-backup-progress.json"), "utf8")).toContain("backup");
+});
 test("runtime backup refuses live owners, existing destinations, and source aliases", async () => {
  const f = await fixture();
  const release = await acquireStoreOwnership(f.storePath);
@@ -120,3 +137,33 @@ test("runtime backups reject Git redirections and state nested inside the brain"
  await writeFile(join(f.repositoryRoot, ".git", "objects", "info", "alternates"), "/outside/objects");
  await expect(createRuntimeBackup(f.config, f)).rejects.toThrow("alternates");
 });
+
+test("offline backups stream large database segments and restore all embedding models without redundant copies", async()=>{
+ const {indexLocalEmbeddings,semanticSearch}=await import("../src/brain/local-embeddings");
+ const {buildAndActivateEmbeddingModel,rollbackEmbeddingModel}=await import("../src/brain/embedding-state");
+ const {vectorInventory}=await import("../src/brain/vector-maintenance");
+ const {open}=await import("node:fs/promises");
+ const f=await fixture(), scope={tenantId:"local",brainId:(await f.repository.getIdentity()).brainId};
+ const provider=(id:string)=>({model:{id,dimensions:2},embed:async(texts:string[])=>texts.map(()=>[1,0])});
+ const db=await openPgliteBrainStore(f.storePath);
+ try {
+  await buildAndActivateEmbeddingModel(db,provider("a"),scope);
+  await buildAndActivateEmbeddingModel(db,provider("b"),scope);
+  await db.query("UPDATE brain_chunks SET embedding_model='a',embedding='[1,0]'::vector");
+  const {clearDuplicateVectors}=await import("../src/brain/vector-maintenance");
+  expect(await clearDuplicateVectors(db,scope)).toBe(1);
+ }finally{await db.close();}
+ const file=await open(join(f.storePath,"base","5","t0_99999999"),"wx");
+ try {await file.truncate(256*1024*1024+1);}finally{await file.close();}
+ await createRuntimeBackup(f.config,f);
+ const copy=await restoreRuntimeBackup({backupPath:f.destination,destination:join(f.root,"restored")});
+ const restored=await openPgliteBrainStore(copy.storePath);
+ try {
+  expect((await vectorInventory(restored,scope)).legacy).toBe(0);
+  expect((await rollbackEmbeddingModel(restored)).id).toBe("a");
+  for(const model of ["a","b"]) {
+   expect((await semanticSearch(restored,provider(model),"test",1,scope))[0]?.document_id).toBe(f.page.id);
+   expect((await indexLocalEmbeddings(restored,provider(model),1,scope)).embedded).toBe(0);
+  }
+ }finally{await restored.close();}
+},60000);

@@ -33,6 +33,8 @@ The `brain` commands create and maintain Markdown pages in a separate Git reposi
 
 ## Canonical personal brain
 
+[Daily integrations](docs/daily-integrations.md) covers guided setup, client selection, scheduling and recovery for Drive, GA4, Notion, Asana, Linear, GitHub, Vercel, Sentry, Search Console and Stripe.
+
 For the shared runtime, create a configuration outside the brain. For example:
 
 ```json
@@ -141,7 +143,7 @@ manas setup --yes --json
 
 Use `--archive <path>` consistently in the preview and final command when the user selects an external archive. Use `--no-schedule` for manual sync only.
 
-ChatGPT and consumer Claude currently use export imports. Automatic local discovery covers Claude Code, Codex, Pi, Cursor, and Grok.
+ChatGPT web history can be synchronized through the owner-only [web chat connector](docs/chat-connectors.md). Consumer Claude conversations remain available through export imports until its browser reader passes live acceptance. Automatic local discovery covers Claude Code, Codex, Pi, Cursor, and Grok.
 
 ## Configuration and privacy
 
@@ -173,12 +175,12 @@ The release gate validates capability parity, runbooks, a disposable pgvector/Po
 
 ## Releases
 
-Releases are created by pushing a version tag that exactly matches `package.json`, for example `v0.1.1`. The release workflow reruns the full verification gate, compiles native macOS binaries (`manas-darwin-arm64` and `manas-darwin-x64`), applies an ad-hoc signature, and publishes both with a `SHA256SUMS` checksum manifest and GitHub build-provenance attestations. Release binaries are not signed with an Apple Developer ID or notarized by Apple.
+Releases are created by pushing a version tag that exactly matches `package.json`, for example `v0.2.0`. The release workflow reruns the full verification gate, compiles native macOS binaries (`manas-darwin-arm64` and `manas-darwin-x64`), applies an ad-hoc signature, and publishes both with a `SHA256SUMS` checksum manifest and GitHub build-provenance attestations. Release binaries are not signed with an Apple Developer ID or notarized by Apple.
 
 To prepare the same artifacts locally:
 
 ```sh
-MANAS_RELEASE_TAG=v0.1.1 bun run build:release
+MANAS_RELEASE_TAG=v0.2.0 bun run build:release
 (cd dist && shasum -a 256 -c SHA256SUMS)
 ```
 
@@ -237,6 +239,14 @@ merge proposals, and bounded relationship queries.
 
 [Google ingestion](docs/google-ingestion.md) documents read-only OAuth setup,
 Keychain credentials, account and boundary selection, durable cursors and recurring ingestion.
+
+[Web chat connectors](docs/chat-connectors.md) documents browser sign-in, preview,
+backfill, provider readiness, schedules and profile handling.
+
+[Fathom sync](docs/fathom.md) covers personal Keychain connection, transcript backfill,
+daily reconciliation, and optional local recording downloads.
+
+[Obsidian brain vault](docs/brain-vault.md) documents the canonical vault, generated index, and safe note editing.
 
 See [macOS canonical service](docs/macos-service.md) for persistent runtime installation, startup recovery, status, and ownership-aware removal.
 

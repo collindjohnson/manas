@@ -1,0 +1,55 @@
+Object.assign(render, {
+ async search(parent, current) {
+  const status = await api("status"); if (!current()) return;
+  const hasAnswerModel = status.providers.some((provider) => provider.kind === "generation" && provider.configured);
+  const answerResults = el("section"); answerResults.setAttribute("aria-label", "Answers from your library");
+  const history = el("section"); history.setAttribute("aria-label", "Recent answers");
+  const loadHistory = async () => {
+   history.replaceChildren(el("h2", "Recent answers"));
+   try {
+    const recent = await op("answers.recent", { limit: 10 });
+    if (!recent.answers.length) { history.append(el("p", "Questions you ask here will appear after an answer is available.", "muted")); return; }
+    for (const answer of recent.answers) {
+     if (answer.freshness !== "current") { history.append(card("Answer no longer current", "Information changed or is no longer available. Ask again for a current answer.")); continue; }
+     const item = card(answer.question || "Recent answer");
+     item.append(el("p", answer.outcome === "answered" ? answer.answer : answer.outcome === "insufficient_evidence" ? "There was not enough current information to answer this question." : "The Answer model could not complete this request.", "excerpt"));
+     if (answer.createdAt) item.append(el("p", "Answered " + new Date(answer.createdAt).toLocaleString(), "muted"));
+     const paths = [...new Set((answer.citations || []).map((citation) => citation.path).filter(Boolean))];
+     if (paths.length) { const sources = el("p", "Sources: " + paths.join(" · "), "muted"); item.append(sources); }
+     if (answer.outcome === "answered") answerFeedbackControls(item, answer.answerId);
+     history.append(item);
+    }
+   } catch (error) { history.append(card("Recent answers unavailable", error.message)); }
+  };
+  const ask = form(parent, "Ask your library", "Get a grounded answer", (node) => field(node, "question", "Question", "textarea"), async (value) => {
+   const result = await op("reasoning.answer", { question: value.question }); if (!current()) return;
+   answerResults.replaceChildren(); const node = card(result.outcome === "answered" ? "Grounded answer" : result.outcome === "insufficient_evidence" ? "Not enough evidence" : "Answer needs attention");
+   node.append(el("p", result.outcome === "answered" ? result.answer : result.outcome === "insufficient_evidence" ? "I couldn't find enough current information in your library to answer this question." : "The Answer model couldn't complete this request. Check model health and try again.", "excerpt"));
+   if (result.knowledgeGaps?.length) { const gaps = el("ul"); for (const gap of result.knowledgeGaps) gaps.append(el("li", gap)); node.append(gaps); }
+   const paths = [...new Set((result.citations || []).map((citation) => citation.path).filter(Boolean))];
+   if (paths.length) { const sources = card("Sources"); for (const path of paths) sources.append(el("p", path)); actions(sources, button("Browse library", () => load("items"))); node.append(sources); }
+   if (result.outcome === "answered" && result.answerId) answerFeedbackControls(node, result.answerId);
+   answerResults.append(node); message(result.outcome === "answered" ? "Answer ready with current sources." : "No grounded answer was available.");
+   await loadHistory();
+  });
+  ask.querySelector('button[type="submit"]').disabled = !hasAnswerModel;
+  if (!hasAnswerModel) { ask.append(el("p", "Configure an Answer model in Settings to ask a question. Keyword and semantic search remain available below.", "muted")); actions(ask, button("Configure Answer model", () => load("settings"))); }
+  parent.append(answerResults, history); await loadHistory(); if (!current()) return;
+  const results = el("section"); results.setAttribute("aria-label", "Brain search results");
+  form(parent, "Search the brain", "Search", (node) => { field(node, "query", "Search terms"); choice(node, "mode", "Search mode", [["keyword", "Keyword"], ["hybrid", "Keyword and semantic"]]); }, async (value) => {
+   const found = await op("retrieval.search", { query: value.query, limit: 30, options: { mode: value.mode } }); markSetupProgress("searched"); results.replaceChildren();
+   if (!found.results.length) empty(results, "No current source matched.");
+   for (const hit of found.results) {
+    const node = card(hit.title || hit.path); node.append(el("p", hit.verifiedText || hit.text, "excerpt"));
+    const meta = hit.metadata || {}, chips = [meta.source && "source/" + meta.source, meta.contentType && "type/" + meta.contentType, meta.project && "project/" + meta.project, ...(Array.isArray(meta.businessLabels) ? meta.businessLabels.filter(tag => typeof tag === "string") : []), ...(Array.isArray(meta.topicTags) ? meta.topicTags.map(tag => "topic/" + tag) : [])].filter(Boolean);
+    if (chips.length) node.append(el("p", chips.join(" · "), "muted"));
+    if (meta.sourceUrl && /^https?:\/\//.test(meta.sourceUrl)) { const anchor = el("a", "Open source"); anchor.href = meta.sourceUrl; anchor.rel = "noopener noreferrer"; anchor.target = "_blank"; node.append(anchor); }
+    if (Array.isArray(meta.recordingLinks)) for (const recording of meta.recordingLinks) { const target = recordingTarget(recording, hit.path); if (!target) continue; const anchor = el("a", target.label); anchor.href = target.href; anchor.rel = "noopener noreferrer"; anchor.target = "_blank"; node.append(anchor); }
+    detail(node, hit.citation, "Source citation");
+    if (typeof hit.path === "string" && hit.path) actions(node, button("Open library item", () => navigateToItem(hit.path)));
+    results.append(node);
+   }
+   message(found.results.length + " matching passages.");
+  }); parent.append(results);
+ },
+});

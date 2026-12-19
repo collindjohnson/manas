@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 const modulePath = ["..", "src", "brain", "providers"].join(String.fromCharCode(47));
-	const { diagnoseProvider, OpenAiCompatibleEmbeddingProvider, OpenAiCompatibleGenerationProvider, OpenAiCompatibleRerankerProvider, OpenAiCompatibleStructuredExtractionProvider, OpenAiCompatibleTranscriptionProvider, modelFingerprint } = await import(modulePath);
+	const { diagnoseProvider, discoverProviderModels, OpenAiCompatibleEmbeddingProvider, OpenAiCompatibleGenerationProvider, OpenAiCompatibleRerankerProvider, OpenAiCompatibleStructuredExtractionProvider, OpenAiCompatibleTranscriptionProvider, modelFingerprint } = await import(modulePath);
 
 describe("OpenAI-compatible embedding provider", () => {
 	test("validates response cardinality and pinned vector dimensions", async () => {
@@ -136,12 +136,52 @@ describe("OpenAI-compatible embedding provider", () => {
 		} finally { globalThis.fetch = original; }
 	});
 
+	test("POST-only generation endpoints are not declared unavailable when discovery is unsupported", async () => {
+		const requests: Array<{ method: string; url: string }> = [];
+		const fetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input), method = init?.method ?? "GET";
+			requests.push({ method, url });
+			if (method === "GET" && url.endsWith("/v1/models")) return new Response("method not supported", { status: 405 });
+			if (method === "POST" && url.endsWith("/v1/chat/completions")) return Response.json({ choices: [{ message: { content: "OK" } }] });
+			return new Response("unexpected request", { status: 404 });
+		}) as typeof fetch;
+		const endpoint = "http://127.0.0.1:11434/v1/chat/completions";
+		const discovery = await diagnoseProvider({ endpoint, fetcher });
+		expect(discovery).toMatchObject({ reachable: null, inconclusive: true, status: 405 });
+		const model = new OpenAiCompatibleGenerationProvider("fixture", endpoint, undefined, "local", {}, { fetcher });
+		expect(await model.generate("Reply with exactly OK.")).toBe("OK");
+		expect(requests).toEqual([
+			{ method: "GET", url: "http://127.0.0.1:11434/v1/models" },
+			{ method: "POST", url: endpoint },
+		]);
+	});
+
 	test("diagnoses local provider protocols without falling back to hosted endpoints", async () => {
 		const diagnostic = await diagnoseProvider({ endpoint: "http://127.0.0.1:11434/api/tags", fetcher: async () => new Response("ok", { status: 200 }) });
 		expect(diagnostic).toMatchObject({ protocol: "ollama", privacy: "local", reachable: true, status: 200 });
 		const failed = await diagnoseProvider({ endpoint: "http://127.0.0.1:8080/health", fetcher: async () => { throw new Error("offline"); } });
 		expect(failed).toMatchObject({ protocol: "llama.cpp", reachable: false, error: "offline" });
 		await expect(diagnoseProvider({ endpoint: "https://example.invalid/v1/models" })).rejects.toThrow("loopback");
+	});
+
+	test("discovers OpenAI-compatible and Ollama models without exposing response metadata", async () => {
+		const requests: Array<{ method: string; url: string; authorization?: string }> = [];
+		const fetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
+			requests.push({ method: init?.method ?? "GET", url: String(input), authorization: new Headers(init?.headers).get("authorization") ?? undefined });
+			if (String(input).includes("127.0.0.1")) return Response.json({ data: [{ id: "answer-small" }, { id: "answer-large" }] });
+			return Response.json({ models: [{ name: "search:latest" }] });
+		}) as typeof fetch;
+		const compatible = await discoverProviderModels({ endpoint: "http://127.0.0.1:11434/v1/chat/completions", apiKey: "private-model-key", fetcher });
+		const ollama = await discoverProviderModels({ endpoint: "http://localhost:11434/api/embed", fetcher });
+		expect(compatible).toMatchObject({ protocol: "openai-compatible", models: ["answer-large", "answer-small"], supported: true });
+		expect(ollama).toMatchObject({ protocol: "ollama", models: ["search:latest"], supported: true });
+		expect(requests.map(({ method, authorization }) => ({ method, authorization }))).toEqual([
+			{ method: "GET", authorization: "Bearer private-model-key" },
+			{ method: "GET", authorization: undefined },
+		]);
+		expect(new URL(requests[0]!.url).pathname.endsWith("models")).toBe(true);
+		expect(new URL(requests[1]!.url).pathname.endsWith("tags")).toBe(true);
+		expect(JSON.stringify([compatible, ollama])).not.toContain("private-model-key");
 	});
 
 	test("keeps every local provider offline when networking is disabled", async () => {
@@ -205,4 +245,40 @@ test("oversized provider bodies are rejected and cancelled before JSON parsing",
  const fetcher = (async () => new Response(new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(new Uint8Array(16 * 1024 * 1024 + 1)); }, cancel() { cancelled = true; } }))) as unknown as typeof fetch;
  await expect(new OpenAiCompatibleGenerationProvider("local", "http://127.0.0.1/model", undefined, "local", {}, { fetcher }).generate("fixture")).rejects.toThrow("exceeded 16 MiB");
  expect(cancelled).toBe(true);
+});
+
+test("Qwen instructs queries only and maps sorted reranker indices back to documents", async () => {
+	const inputs: string[][] = [];
+	const fetcher = (async (_url, init) => {
+		const {input} = JSON.parse(String(init?.body));
+		if (!input) return Response.json({results: [{index:1,relevance_score:0.95},{index:0,relevance_score:0.02}]});
+		inputs.push(input);
+		return Response.json({data:[{embedding:Array(1536).fill(1/Math.sqrt(1536))}]});
+	}) as typeof fetch;
+	const endpoint = "http://127.0.0.1:8798";
+	const provider = new OpenAiCompatibleEmbeddingProvider({id:"Qwen3-Embedding-8B", dimensions:1536},endpoint,undefined,"local",{fetcher});
+	await provider.embed(["passage"]);
+	await provider.embed(["question"],"query");
+	expect(inputs).toEqual([["passage"],["Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: question"]]);
+	const ranker = new OpenAiCompatibleRerankerProvider("Qwen3-Reranker-8B",endpoint,undefined,"local",{},{fetcher});
+	expect(await ranker.rerank("question",[{id:"a",text:"noise"},{id:"b",text:"answer"}])).toEqual([{id:"b",score:0.95},{id:"a",score:0.02}]);
+});
+
+test("Qwen reuses identical queries and scores but invalidates edited passages", async () => {
+	let calls = 0;
+	const fetcher = (async (_url, init) => {
+		calls++;
+		const {input} = JSON.parse(String(init?.body));
+		return Response.json(input ? {data:[{embedding:[1,0]}]} : {results:[{index:0,relevance_score:0.9}]});
+	}) as typeof fetch;
+	const endpoint = "http://127.0.0.1:8798";
+	const embed = new OpenAiCompatibleEmbeddingProvider({id:"Qwen3-Embedding-8B",dimensions:2},endpoint,undefined,"local",{fetcher});
+	const rank = new OpenAiCompatibleRerankerProvider("Qwen3-Reranker-8B",endpoint,undefined,"local",{},{fetcher});
+	const first = await embed.embed(["hello"],"query");
+	first[0]![0] = 0;
+	expect(await embed.embed(["hello"],"query")).toEqual([[1,0]]);
+	await embed.embed(["hello"],"document");
+	expect(calls).toBe(2);
+	for (const text of ["one","one","two"]) await rank.rerank("hello",[{id:"a",text}]);
+	expect(calls).toBe(4);
 });

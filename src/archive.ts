@@ -113,12 +113,32 @@ function sourceKey(provider: unknown, sourceId: unknown): string | undefined {
 	return normalizedProvider ? `${normalizedProvider}\0${sourceId}` : undefined;
 }
 
-export async function scanArchive(root: string): Promise<ArchiveScan> {
+// Metadata belongs to this scan only. Never carry a cached scan across syncs.
+const stamps = new WeakMap<ArchiveScan, Map<string,string>>();
+async function stamp(path: string) {
+ const s = await stat(path, { bigint: true });
+ return [s.dev,s.ino,s.size,s.ctimeNs,s.mtimeNs].join(":");
+}
+export async function archiveScanCurrent(root:string, scan:ArchiveScan) {
+ const known = stamps.get(scan);
+ if (!known) return false;
+ const paths = await walkMarkdown(root);
+ if (paths.length !== known.size) return false;
+ for (let i=0;i<paths.length;i+=32) {
+  const unchanged = await Promise.all(paths.slice(i,i+32).map(async path => known.get(path) === await stamp(path)));
+  if (unchanged.includes(false)) return false;
+ }
+ return true;
+}
+
+export async function scanArchive(root: string, trackChanges = false): Promise<ArchiveScan> {
+ const versions = new Map<string,string>();
 	const documents: ArchiveDocument[] = [];
 	const bySource = new Map<string, ArchiveDocument>();
 	const byManasId = new Map<string, ArchiveDocument>();
 	const warnings: string[] = [];
 	for (const path of await walkMarkdown(root)) {
+		if (trackChanges) versions.set(path, await stamp(path));
 		const text = await readFile(path, "utf8");
 		const parsed = parseFrontmatter(text);
 		if (!parsed) {
@@ -175,7 +195,9 @@ export async function scanArchive(root: string): Promise<ArchiveScan> {
 			else bySource.set(key, document);
 		}
 	}
-	return { documents, bySource, byManasId, warnings };
+	const result = { documents, bySource, byManasId, warnings };
+	if (trackChanges) stamps.set(result, versions);
+	return result;
 }
 
 function scalar(value: string | number | boolean | null | undefined): string {
@@ -219,6 +241,9 @@ export function renderNewDocument(conversation: Conversation): {
 		field("source_type", "transcript"),
 		field("source_id", conversation.sourceId),
 		field("source_path", conversation.sourcePath),
+		field("source_url", conversation.webSourceUrl),
+		field("source_surface", conversation.sourceSurface),
+		field("connection_id", conversation.connectionId),
 		field("created_at", conversation.createdAt),
 		field("updated_at", conversation.updatedAt),
 		field("original_created_at", conversation.createdAt),

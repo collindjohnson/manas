@@ -1,0 +1,106 @@
+Object.assign(render, {
+ async home(parent, current) {
+  const [status, reminders, jobs, connectionResults, changeResults] = await Promise.all([
+   api("status"), op("reminders.list", { limit: 100 }), op("jobs.list", { limit: 20 }),
+   Promise.allSettled([api("fathom/status"), op("google.sources.status"), op("connectors.status"), op("local-source.list")]),
+   Promise.allSettled([op("maintenance.proposals", { limit: 20 }), op("entities.reviews", { limit: 20 })]),
+  ]); if (!current()) return;
+  $("brain-id").textContent = status.brainId;
+  const grid = el("div", undefined, "grid");
+  for (const [title, value, note] of [["Imported items", status.primaryDocuments, "Saved in your local library"], ["Search", status.projectionCurrent ? "Up to date" : "Needs refresh", status.projectionCurrent ? "Your latest information is searchable" : "Search will update after indexing"], ["Due commitments", reminders.items.length, "Current cited evidence only"]]) { const node = card(title); node.append(el("p", value, "metric"), el("p", note, "muted")); grid.append(node); } parent.append(grid);
+  const [fathomResult, googleResult, chatResult, localResult] = connectionResults;
+  const pendingProposals = changeResults[0].status === "fulfilled" ? (changeResults[0].value.items || []).filter((item) => item.status === "pending").length : 0;
+  const pendingEntityReviews = changeResults[1].status === "fulfilled" ? (changeResults[1].value.reviews || []).filter((item) => item.status === "pending").length : 0;
+  const pendingChanges = pendingProposals + pendingEntityReviews;
+  const connectionRows = [];
+  if (fathomResult.status === "fulfilled" && fathomResult.value.connected) {
+   const source = fathomResult.value;
+   const failed = Boolean(source.downloads?.failed?.count || source.lastJob?.status === "failed");
+   connectionRows.push({ id: "fathom", name: "Fathom", state: failed ? "Needs attention" : "Connected", items: source.meetingsImported || 0, freshness: source.lastJob?.updated_at || null, issue: failed });
+  }
+  if (googleResult.status === "fulfilled") for (const source of googleResult.value.sources || []) {
+   const service = source.boundary?.service || "source", imported = (status.sources || []).find((item) => item.type === "google:" + service);
+   connectionRows.push({ id: "google:" + source.id, name: (source.boundary?.accountEmail || "Google") + " · " + service, state: !source.enabled ? "Paused" : source.lastError ? "Needs attention" : source.running ? "Syncing" : source.lastSuccessAt ? "Connected" : "Connected · not synced", items: imported?.documents ?? 0, freshness: source.lastSuccessAt, issue: Boolean(source.lastError) });
+  }
+  if (chatResult.status === "fulfilled") for (const source of chatResult.value.connections || []) {
+   const needsAttention = Boolean(source.unresolved_failures || source.health !== "connected");
+   connectionRows.push({ id: "chat:" + source.provider, name: source.provider, state: needsAttention ? String(source.health || "Needs attention").replaceAll("_", " ") : "Connected", items: null, freshness: source.last_success_at, issue: needsAttention });
+  }
+  if (localResult.status === "fulfilled") for (const source of localResult.value.sources || []) connectionRows.push({ id: "local:" + source.id, name: source.id, state: !source.enabled ? "Paused" : source.canSync ? "Connected" : "Needs attention", items: source.itemCount, freshness: source.lastImportedAt, issue: !source.enabled ? false : !source.canSync });
+  const importedOnly = (status.sources || []).filter((source) => {
+   const type = String(source.type || "").toLowerCase();
+   return !connectionRows.some((row) => {
+    const name = row.name.toLowerCase();
+    if (type.startsWith("fathom:")) return name === "fathom";
+    if (type.startsWith("google:")) return name.includes(type.slice("google:".length));
+    if (type.startsWith("chatgpt")) return name === "chatgpt";
+    if (type.startsWith("claude")) return name === "claude";
+    return name === type;
+   });
+  });
+  const items = jobs.jobs || jobs, failed = items.filter(job => job.status === "failed"), active = items.filter(job => ["pending", "running"].includes(job.status));
+  const searchUpdateActive = active.some((job) => ["indexing", "projection"].includes(job.type));
+  const searchNeedsUpdate = status.primaryDocuments > 0 && !status.projectionCurrent && !searchUpdateActive;
+  const attentionCount = failed.length + connectionRows.filter((source) => source.issue).length + (searchNeedsUpdate ? 1 : 0) + pendingChanges;
+  const readiness = card("Manas status", status.primaryDocuments ? (attentionCount ? "Your library is available; some work needs attention." : "Your library is ready to use.") : "Ready to set up your library.");
+  const statusLine = status.primaryDocuments ? (status.projectionCurrent ? "Search is current" : searchUpdateActive ? "Search is updating" : "Search needs an update") : "Keyword search works as soon as you add or import information";
+  const connectedCount = connectionRows.filter((source) => source.state === "Connected" || source.state.startsWith("Connected ·") || source.state === "Syncing").length;
+  readiness.append(el("p", statusLine + " · " + connectedCount + " connected source" + (connectedCount === 1 ? "" : "s") + (active.length ? " · " + active.length + " task" + (active.length === 1 ? "" : "s") + " in progress" : ""), "muted"));
+  if (attentionCount) readiness.append(el("p", attentionCount + " item" + (attentionCount === 1 ? " needs" : "s need") + " attention.", "error"));
+  const fixes = [];
+  if (connectionRows.some((source) => source.issue)) fixes.push(button("Fix a connection", () => load("connections"), true));
+  if (failed.length) fixes.push(button("Review failed work", () => load("activity"), !fixes.length));
+  if (searchNeedsUpdate) fixes.push(button("Update Search", () => load("settings"), !fixes.length));
+  if (!status.primaryDocuments) fixes.push(button("Connect a source", () => load("connections"), true));
+  if (fixes.length) actions(readiness, ...fixes);
+  parent.append(readiness);
+  if (pendingChanges) {
+   const review = card("Review changes", pendingChanges + " maintenance suggestion" + (pendingChanges === 1 ? "" : "s") + " need your review.");
+   actions(review, button("Review changes", () => load("proposals"), true)); parent.append(review);
+  }
+  const shortcuts = card("Quick actions", "Get started or continue where you left off.");
+  actions(shortcuts, button("Connect a source", () => load("connections"), true), button("Sync now", async () => { const result = await queueSyncAll(); await load("activity"); const summary = syncAllSummary(result); message(result.queued || result.failed || result.skipped || result.resumed ? summary : "No connected sources are ready to sync. Open Connections to review setup."); const outcomes = card("Sync results", "Each connected source reports its own result."); for (const item of result.results) { const status = item.status === "queued" ? "Sync queued" : item.status === "skipped" ? "Paused" : "Needs attention"; outcomes.append(el("p", item.source + " · " + status + (item.reason ? " · " + item.reason : ""))); } if (!result.results.length) outcomes.append(el("p", "No enabled sources were found. Connect a source to begin.")); $("content").prepend(outcomes); }), button("Add a note", () => load("items")), button("Search", () => load("search")));
+  parent.append(shortcuts);
+  render.storage(parent, current);
+  const sources = card("Connected information", "Connection state and the last successful import for each saved source.");
+  if (!connectionRows.length && !importedOnly.length) sources.append(el("p", "No connected sources yet. Connect a source to get started.", "muted"));
+  for (const source of connectionRows) {
+   const count = source.items === null ? "" : " · " + source.items + " items";
+   const freshness = source.freshness ? new Date(source.freshness).toLocaleString() : "No successful import yet";
+   const row = el("div"); row.append(el("p", source.name + " · " + source.state + count + " · last import " + freshness, source.issue ? "error" : ""));
+   if (source.id) actions(row, button("Open connection", () => navigateToConnection(source.id)));
+   sources.append(row);
+  }
+  for (const source of importedOnly) sources.append(el("p", friendlySource(source.type) + " · " + source.documents + " items · last import " + (source.lastImportedAt ? new Date(source.lastImportedAt).toLocaleString() : "not recorded")));
+  actions(sources, button("Manage connections", () => load("connections"))); parent.append(sources);
+  const recent = card("Recent additions", "The newest imported items Manas has saved in your library.");
+  if (status.recentAdditions?.length) {
+   const list = el("ul");
+   for (const item of status.recentAdditions) { const row = el("li"); row.append(el("span", item.title + " · " + friendlySource(item.sourceType) + " · " + new Date(item.addedAt).toLocaleString())); actions(row, button("Open item", () => navigateToItem(item.path))); list.append(row); }
+   recent.append(list); actions(recent, button("Browse library", () => load("items"), true));
+  } else {
+   recent.append(el("p", "No recent imported items yet. Add a note or connect a source to build your library.", "muted"));
+   actions(recent, button("Add a note", () => load("items")), button("Connect a source", () => load("connections"), true));
+  }
+  parent.append(recent);
+  const progress = setupProgress();
+  const setupSteps = [
+   { key: "connected", label: "Connect a source", done: connectionRows.length > 0, action: button("Open Connections", () => load("connections")) },
+   { key: "reviewed", label: "Review its import scope", done: Boolean(progress.reviewed), action: button("Review Connections", () => load("connections")) },
+   { key: "imported", label: "Run your first import", done: status.primaryDocuments > 0, action: button("Sync now", async () => { const result = await queueSyncAll(); message(result.queued || result.failed || result.skipped || result.resumed ? syncAllSummary(result) : "No connected sources are ready to sync. Open Connections to review setup."); await load("activity"); }) },
+   { key: "searched", label: "Try a search", done: Boolean(progress.searched), action: button("Try Search", () => load("search"), true) },
+  ];
+  if (setupSteps.some((step) => !step.done)) {
+   const setup = card("Your first steps", "Progress is saved in this browser. You can leave and come back later. Model setup is optional; keyword search works without one.");
+   const list = el("ol", undefined, "setup-checklist");
+   for (const step of setupSteps) { const row = el("li"); row.append(el("span", (step.done ? "Complete · " : "Next · ") + step.label)); if (!step.done) row.append(step.action); list.append(row); }
+   setup.append(list); parent.append(setup);
+  }
+  const models = card("Models (optional)", "Keyword search works without a model. An Answer model writes summaries; a Search model finds information by meaning.");
+  const answerModel = status.providers.find(provider => provider.kind === "generation"), searchModel = status.providers.find(provider => provider.kind === "embedding");
+  models.append(el("p", "Answer model · " + (answerModel?.configured ? "Configured" : "Not configured")), el("p", "Search model · " + (searchModel?.configured ? "Configured" : "Not configured; keyword search is ready")));
+  actions(models, button("Check models", () => load("sources"))); parent.append(models);
+  if (failed.length) { const attention = card("Needs attention", failed.length + " background task" + (failed.length === 1 ? " needs" : "s need") + " a retry or review."); actions(attention, button("Review and fix", () => load("activity"), true)); parent.append(attention); }
+  const work = card("Recent activity"); for (const job of items.slice(0, 5)) work.append(el("p", friendlyJob(job.type) + " · " + job.status + (job.progress?.phase ? " · " + job.progress.phase : ""))); if (!items.length) work.append(el("p", "No background work yet.", "muted")); if (active.length || items.length) actions(work, button("View Activity", () => load("activity"))); parent.append(work);
+ },
+});

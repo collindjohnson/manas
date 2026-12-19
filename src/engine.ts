@@ -58,6 +58,9 @@ export interface BrainEngineOptions {
 	configLoad?: LoadConfigOptions;
 	providers?: Partial<BrainProviderBundle>;
 	auth?: Partial<BrainAuthBundle>;
+	deferProjection?: boolean;
+	cleanTemporaryRelations?: boolean;
+	holdLabelingForBrain?: string;
 }
 
 function hashSecret(value: string): string {
@@ -86,10 +89,10 @@ export function createBrainProviders(config: Config, overrides: Partial<BrainPro
 	const embedding = endpointConfig(settings.embedding);
 	if (!providers.embedding && embedding) {
 		if (embedding.dimensions === undefined) throw new Error("configured embedding provider dimensions are required");
-		providers.embedding = new OpenAiCompatibleEmbeddingProvider({ id: embedding.model, dimensions: embedding.dimensions }, embedding.endpoint, embedding.apiKey, embedding.privacy);
+		providers.embedding = new OpenAiCompatibleEmbeddingProvider({ id: embedding.model, dimensions: embedding.dimensions }, embedding.endpoint, embedding.apiKey, embedding.privacy, { timeoutMs: config.brain?.requestTimeoutMs });
 	}
-	if (!providers.reranking && reranking) providers.reranking = new OpenAiCompatibleRerankerProvider(reranking.model, reranking.endpoint, reranking.apiKey, reranking.privacy, { provider: reranking.provider, revision: reranking.revision });
-	if (!providers.generation && generation) providers.generation = new OpenAiCompatibleGenerationProvider(generation.model, generation.endpoint, generation.apiKey, generation.privacy, { provider: generation.provider, revision: generation.revision });
+	if (!providers.reranking && reranking) providers.reranking = new OpenAiCompatibleRerankerProvider(reranking.model, reranking.endpoint, reranking.apiKey, reranking.privacy, { provider: reranking.provider, revision: reranking.revision }, { timeoutMs: config.brain?.requestTimeoutMs });
+	if (!providers.generation && generation) providers.generation = new OpenAiCompatibleGenerationProvider(generation.model, generation.endpoint, generation.apiKey, generation.privacy, { provider: generation.provider, revision: generation.revision }, { timeoutMs: config.brain?.requestTimeoutMs });
 	const transcription = endpointConfig(settings.transcription);
 	if (!providers.transcription && transcription) providers.transcription = new OpenAiCompatibleTranscriptionProvider(transcription.model, transcription.endpoint, transcription.apiKey, transcription.privacy, { provider: transcription.provider, revision: transcription.revision });
 	const extraction = endpointConfig(settings.extraction);
@@ -126,23 +129,26 @@ export async function createBrainEngine(options: BrainEngineOptions): Promise<Br
 	assertLocalInferenceConfig(config);
 	const repository = new BrainRepository(options.repositoryRoot, options.repositoryOptions);
 	await repository.initialize();
-	const store = options.storePath ? await openPgliteBrainStore(options.storePath) : undefined;
+	const store = options.storePath ? await openPgliteBrainStore(options.storePath, { cleanTemporaryRelations: options.cleanTemporaryRelations }) : undefined;
 	try {
 		await repository.ensureInitialCommit();
-		if (store && await repository.head()) {
+		if (store && !options.deferProjection && await repository.head()) {
 			const snapshot = await repository.snapshot();
 			const active = await store.query<{ git_commit: string }>("SELECT git_commit FROM brain_active_projection_runs WHERE tenant_id = $1 AND brain_id = $2", ["local", snapshot.brainId]);
 			if (active[0]?.git_commit !== snapshot.commit) await indexBrainRepository(store, repository);
 		}
 		const providers = createBrainProviders(config, options.providers);
 		const auth = await configuredAuth(config, store, options.auth);
+		// Keep the hold through config replacement. Only the restarted worker uses the new retrieval providers.
+		const holdTopicLabeling = !!options.holdLabelingForBrain && options.holdLabelingForBrain === (await repository.getIdentity()).brainId;
+		if (holdTopicLabeling) console.info("Topic labeling held until MLX retrieval cutover");
 		const workerId = "engine-" + randomUUID();
 		let operations: OperationRegistry;
 		const jobHandlers = store ? createRuntimeJobHandlers({ store, repository, config, providers, workerId, executeCatalog: (context, name, input) => operations.execute(context, name, input) }) : undefined;
 		operations = createFullOperationRegistry({ handlers: { "jobs.run-one": async (context) => {
 			if (context.allowedAccessLabels !== undefined) throw Object.assign(new Error("owner_access_required"), { code: "owner_access_required", retryable: false, suggestedFix: "Use unrestricted owner administration for background work." });
 			if (!store || !jobHandlers) throw new Error("jobs require a configured operational store");
-			return { job: await runOneJob(store, workerId, jobHandlers, { tenantId: context.tenantId ?? "local" }) ?? null };
+			return { job: await runOneJob(store, workerId, jobHandlers, { tenantId: context.tenantId ?? "local", holdTopicLabeling }) ?? null };
 		} }, backupConfig: config, stateRoot: config.stateRoot, repository, ...(store ? { store, controlPlane: new DurableControlPlane(store) } : {}), embeddingProvider: providers.embedding, rerankerProvider: providers.reranking, generationProvider: providers.generation, transcriptionProvider: providers.transcription });
 		return { repository, operations, ...(store ? { store } : {}), config, providers, auth, close: async () => { await store?.close(); } };
 	} catch (error) {

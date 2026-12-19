@@ -23,10 +23,12 @@ test("open loops persist, enforce revisions, and replay without undoing a later 
   const first = await putOpenLoop(repository, owner, input);
   const reopened = new BrainRepository(repository.root);
   expect(await getOpenLoop(reopened, owner, first.id)).toMatchObject({ title: input.title, status: "open", visibility: ["private"] });
+  const edited = await putOpenLoop(repository, owner, { ...input, id: first.id, expectedRevision: first.revision, title: "Send revised Juniper proposal", participants: ["Maya", "Alex"], idempotencyKey: "loop-edit" });
+  expect(await getOpenLoop(repository, owner, first.id)).toMatchObject({ title: "Send revised Juniper proposal", participants: ["Alex", "Maya"], dueAt: new Date(input.dueAt).toISOString() });
   expect((await listOpenLoops(reopened, { scope: "read", allowedAccessLabels: [] })).items).toEqual([]);
   await expect(putOpenLoop(repository, owner, { ...input, title: "Changed" })).rejects.toMatchObject({ code: "idempotency_conflict" });
   await expect(setOpenLoopStatus(repository, owner, { id: first.id, expectedRevision: "stale", status: "done", idempotencyKey: "bad" })).rejects.toMatchObject({ code: "revision_conflict" });
-  const closed = await setOpenLoopStatus(repository, owner, { id: first.id, expectedRevision: first.revision, status: "done", idempotencyKey: "done" });
+  const closed = await setOpenLoopStatus(repository, owner, { id: first.id, expectedRevision: edited.revision, status: "done", idempotencyKey: "done" });
   expect(await putOpenLoop(repository, owner, input)).toMatchObject({ id: first.id, currentStatus: "done", originalStatus: "open", replayed: true, revision: closed.revision });
   expect((await listOpenLoops(repository, owner, { status: "open" })).items).toEqual([]);
   expect((await listOpenLoops(repository, owner, { participant: "maya", status: "done" })).items).toHaveLength(1);

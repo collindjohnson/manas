@@ -36,6 +36,12 @@ describe("source synchronization", () => {
 		const deleted = { id: "fixture", list: async () => [{ externalId: "one", suggestedPath: join("notes", "source.md"), content: "", deleted: true, provenance: { sourceType: "fixture", retrievedAt: "2026-07-24T00:02:00.000Z" } }] };
 		expect(await syncSource(deleted, brain)).toEqual({ created: 0, updated: 0, stale: 1, quarantined: 0 });
 		expect((await brain.listPages())[0]?.stale).toBe(true);
+		expect(await syncSource({ id: "fixture", async *scan() {} }, brain)).toMatchObject({ stale: 0, updated: 0 });
+		expect((await brain.listPages())[0]?.stale).toBe(true);
+		expect(await syncSource(changed, brain)).toMatchObject({ created: 0, updated: 1 });
+		expect(await brain.listPages()).toEqual([expect.objectContaining({ id: first.id, stale: false })]);
+		expect((await brain.getPage(first.path)).content).toContain("Personal annotation");
+		expect(await syncSource(changed, brain)).toMatchObject({ created: 0, updated: 0 });
 	});
 
 	test("accepts streaming source adapters", async () => {
