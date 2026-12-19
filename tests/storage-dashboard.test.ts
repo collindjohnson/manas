@@ -37,7 +37,10 @@ test("storage groups distinct locations, ignores foreign backups and links, and 
 		const initial = read();
 		expect(read()).toBe(initial);
 		const first = await initial;
-		expect(first.sizes.backups).toBe((await stat(join(root, "backup-matching", "manifest.json"))).blocks * 512);
+		// du -sk includes directory allocation (nonzero on ext4) and rounds to KiB.
+		const matching = join(root, "backup-matching");
+		const blocks = (await stat(matching)).blocks + (await stat(join(matching, "manifest.json"))).blocks;
+		expect(first.sizes.backups).toBe(Math.ceil(blocks / 2) * 1024);
 		expect(first.sizes.connectors).toBeUndefined();
 		expect(first.sizes.archive).toBeGreaterThan(0);
 		expect(first.sizes.database).toBeGreaterThanOrEqual(first.wal.bytes);
