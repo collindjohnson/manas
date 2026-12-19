@@ -9,6 +9,9 @@ export class StoreOwnedError extends Error {
 	constructor() { super("The Manas store is already owned by another runtime."); }
 }
 
+// Keep ownership alive even when a caller loses its release callback.
+const activeOwnerships = new Set<Database>();
+
 // A kernel-released SQLite transaction. Never unlink the permanent lock file.
 export async function acquireStoreOwnership(directory: string): Promise<() => void> {
 	await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -25,6 +28,11 @@ export async function acquireStoreOwnership(directory: string): Promise<() => vo
 		if ((error as { code?: string }).code === "SQLITE_BUSY") throw new StoreOwnedError();
 		throw error;
 	}
-	let closed = false;
-	return () => { if (!closed) { closed = true; database.close(); } };
+	activeOwnerships.add(database);
+	return () => {
+		if (activeOwnerships.has(database)) {
+			database.close();
+			activeOwnerships.delete(database);
+		}
+	};
 }

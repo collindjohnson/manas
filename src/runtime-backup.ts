@@ -7,6 +7,7 @@ import { acquireStoreOwnership } from "./brain/ownership";
 import { BrainRepository } from "./brain/repository";
 import { openPgliteBrainStore } from "./brain/store";
 import { indexBrainRepositoryIsolated } from "./brain/pglite-indexer";
+import { timeMaintenance } from "./maintenance-timing";
 
 export interface RuntimeBackupEntry { path: string; bytes: number; sha256: string; directory?: true }
 export interface RuntimeBackupManifest {
@@ -163,10 +164,10 @@ export async function createRuntimeBackup(config: Config, input: { repositoryRoo
       if (completed.id === existingProgress.manifest.id) { await rm(progressPath, { force: true }); return completed; }
     } catch { /* The saved checkpoint identifies an incomplete backup that can be resumed. */ }
   }
-  const releaseRuntime = await acquireStoreOwnership(join(config.stateRoot, "service"));
+  const releaseRuntime = await timeMaintenance("backup.runtime-lock", () => acquireStoreOwnership(join(config.stateRoot, "service")));
   let releaseStore: (() => void) | undefined;
   try {
-    releaseStore = await acquireStoreOwnership(storePath);
+    releaseStore = await timeMaintenance("backup.store-lock", () => acquireStoreOwnership(storePath));
     let progress = await readProgress();
     if (!progress) {
       if (destinationExists) throw Object.assign(new Error("backup destination already exists"), { code: "EEXIST" });
@@ -180,7 +181,7 @@ export async function createRuntimeBackup(config: Config, input: { repositoryRoo
       if (contents.length) throw new RuntimeBackupError("backup_progress_invalid", "The backup folder has content but no saved copy checkpoint.", "Preserve that folder and choose a different backup name.");
     }
     const repository = new BrainRepository(repositoryRoot);
-    const manifest = await repository.withConsistentSnapshot(async (snapshot) => {
+    const manifest = await timeMaintenance("backup.snapshot-copy", () => repository.withConsistentSnapshot(async (snapshot) => {
       const deadline = Date.now() + 230_000;
       const [brain, operational] = await Promise.all([inventory(repositoryRoot, "brain", repositoryRoot, deadline), inventory(storePath, "operational", storePath, deadline)]);
       const entries = [...brain, ...operational];
@@ -206,7 +207,7 @@ export async function createRuntimeBackup(config: Config, input: { repositoryRoo
       const [afterBrain, afterOperational] = await Promise.all([inventory(repositoryRoot, "brain", repositoryRoot, deadline), inventory(storePath, "operational", storePath, deadline)]);
       if (JSON.stringify(brain) !== JSON.stringify(afterBrain) || JSON.stringify(operational) !== JSON.stringify(afterOperational)) throw new Error("source changed while copying backup");
       return manifest;
-    });
+    }));
     await syncDirectories(destination); await syncPath(dirname(destination));
     const manifestPath = join(destination, "manifest.json");
     let hasManifest = false;
@@ -251,13 +252,13 @@ export async function restoreRuntimeBackup(input: { backupPath: string; destinat
   const source = await rootDirectory(input.backupPath);
   if ([source, manifest.sourceRepository, manifest.sourceStore].some((root) => inside(root, destination))) throw new Error("restore destination must be outside the backup and original sources");
   await mkdir(destination, { mode: 0o700 });
-  await copyEntries(source, destination, manifest.entries);
+  await timeMaintenance("restore.copy", () => copyEntries(source, destination, manifest.entries));
   const repositoryRoot = join(destination, "brain"), storePath = join(destination, "operational"), stateRoot = join(destination, "state");
   const repository = new BrainRepository(repositoryRoot);
-  const store = await openPgliteBrainStore(storePath);
+  const store = await timeMaintenance("restore.database-open", () => openPgliteBrainStore(storePath));
   try {
     // Preserve operational history, but require fresh authority on a restored installation.
-    await store.transaction(async (transaction) => {
+    await timeMaintenance("restore.database-invalidate", () => store.transaction(async (transaction) => {
       await transaction.query("UPDATE brain_access_tokens SET revoked_at = COALESCE(revoked_at, now())");
       await transaction.query("UPDATE brain_oauth_tokens SET revoked_at = COALESCE(revoked_at, now())");
       await transaction.query("UPDATE brain_web_sessions SET revoked_at = COALESCE(revoked_at, now())");
@@ -273,8 +274,8 @@ export async function restoreRuntimeBackup(input: { backupPath: string; destinat
       await transaction.query("DELETE FROM brain_active_projection_runs");
       await transaction.query("DELETE FROM brain_cache_entries");
       await transaction.query("DELETE FROM brain_projection_runs WHERE brain_id = $1 AND git_commit = $2", [manifest.brainId, manifest.commit]);
-    });
-    await indexBrainRepositoryIsolated(store, repository);
+    }));
+    await timeMaintenance("restore.index", () => indexBrainRepositoryIsolated(store, repository));
   } finally { await store.close(); }
   await mkdir(stateRoot, { mode: 0o700 });
   const configPath = join(destination, "config.json");

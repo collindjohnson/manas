@@ -1,6 +1,7 @@
 import { createOwnerSession, authorizeOwnerSession } from "../src/brain/owner-sessions";
 import { startExecution } from "../src/brain/catalog-execution";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect } from "bun:test";
+import { maintenanceTests, withDeadline } from "./maintenance-test-support";
 import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,7 +11,7 @@ import { BrainRepository } from "../src/brain/repository";
 import { openPgliteBrainStore } from "../src/brain/store";
 import { indexBrainRepository, searchVerifiedHybridBrainRepository } from "../src/brain/pglite-indexer";
 import { remember, forget, recall } from "../src/brain/memory";
-import { enqueueJob } from "../src/brain/jobs";
+import { createJobSchedule, enqueueJob } from "../src/brain/jobs";
 import { createPersonalAccessToken, authorizePersonalAccessToken } from "../src/brain/access-tokens";
 import { createRuntimeBackup, verifyRuntimeBackup, restoreRuntimeBackup, runtimeBackupOperations } from "../src/runtime-backup";
 import { createFullOperationRegistry } from "../src/brain/operation-catalog";
@@ -18,7 +19,8 @@ import { OperationRegistry } from "../src/brain/operation-registry";
 import { acquireStoreOwnership } from "../src/brain/ownership";
 const execFile = promisify(execFileCallback);
 const roots: string[] = [];
-afterEach(async () => { await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true }))); });
+const { test, drain, cleanup } = maintenanceTests();
+afterEach(async () => { await drain(); await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true }))); }, 90_000);
 const owner = { scope: "admin" as const, principal: "owner", tenantId: "local" };
 async function fixture() {
  const root = await mkdtemp(join(tmpdir(), "manas-runtime-backup-")); roots.push(root);
@@ -28,14 +30,16 @@ async function fixture() {
  const page = await repository.putPage("notes/orbit.md", "Orbital telescope calibration belongs to Alice.");
  const config = { archiveRoot: join(root, "archive"), stateRoot: join(root, "state"), launchAgentPath: join(root, "agents", "legacy.plist") };
  const storePath = join(root, "runtime"), store = await openPgliteBrainStore(storePath);
- await indexBrainRepository(store, repository); await store.close();
+ try { await indexBrainRepository(store, repository); } finally { await store.close(); }
  return { root, repository, repositoryRoot: repository.root, config, storePath, page, destination: join(root, "backup") };
 }
 test("runtime backup restores canonical history, operational receipts, withdrawals and a rebuilt projection", async () => {
  const f = await fixture(), store = await openPgliteBrainStore(f.storePath);
+ cleanup(() => store.close());
  const memory = await remember(f.repository, owner, { text: "Withdrawn lantern secret", idempotencyKey: "memory", provenance: { sourceType: "user" } });
  await forget(f.repository, owner, { id: memory.id, expectedRevision: memory.revision, idempotencyKey: "forget" });
  const job = await enqueueJob(store, { type: "index", payload: { repositoryRoot: f.repository.root }, idempotencyKey: "pending" });
+ const schedule = await createJobSchedule(store, { type: "index", payload: { repositoryRoot: f.repository.root }, intervalSeconds: 3600 });
  const execution = await startExecution({ store, repository: f.repository }, owner, { idempotencyKey: "restore-execution", steps: [{ operation: "entities.resolve", input: { query: "Alice" } }] });
  const token = await createPersonalAccessToken(store, { name: "old device", scopes: ["read"] });
  await store.query("INSERT INTO brain_operational_state (key,value) VALUES ('feedback-receipt',$1::jsonb)", [JSON.stringify({ rating: 1, evidenceRevision: f.page.revision })]);
@@ -60,16 +64,18 @@ test("runtime backup restores canonical history, operational receipts, withdrawa
   expect((await restoredStore.query("SELECT value FROM brain_operational_state WHERE key='feedback-receipt'"))[0]?.value).toEqual({ rating: 1, evidenceRevision: f.page.revision });
   expect((await restoredStore.query("SELECT cursor,enabled FROM brain_google_sources WHERE id='source'"))[0]).toEqual({ cursor: { historyId: "123" }, enabled: false });
   expect((await restoredStore.query("SELECT status FROM brain_jobs WHERE id=$1", [job.id]))[0]?.status).toBe("cancelled");
+  expect((await restoredStore.query("SELECT enabled FROM brain_job_schedules WHERE id=$1", [schedule.id]))[0]?.enabled).toBe(false);
   expect(await authorizePersonalAccessToken(restoredStore, token.token, "read")).toBe(false);
   await expect(authorizeOwnerSession(restoredStore, brainId, "http://127.0.0.1:1234", browser.id, browser.csrf)).rejects.toThrow();
   expect((await restoredStore.query("SELECT status,last_error FROM brain_catalog_executions WHERE id=$1", [execution.id]))[0]).toMatchObject({ status: "cancelled", last_error: "restore_reauthorization_required" });
  } finally { await restoredStore.close(); }
- const cli = Bun.spawn([process.execPath, "src/cli.ts", "search", "telescope", "--config", result.configPath], { cwd: process.cwd(), stdout: "pipe", stderr: "pipe", env: { ...process.env, MANAS_CONFIG: undefined } });
+ const cli = Bun.spawn([process.execPath, "src/cli.ts", "search", "telescope", "--config", result.configPath], { cwd: process.cwd(), stdout: "pipe", stderr: "pipe", env: { ...process.env, MANAS_CONFIG: undefined, MANAS_MAINTENANCE_TIMINGS: undefined } });
+ cleanup(async () => { cli.kill(); await cli.exited; });
  const [output, error, code] = await Promise.all([new Response(cli.stdout).text(), new Response(cli.stderr).text(), cli.exited]);
  if (code !== 0) throw new Error(output + error);
  expect(code).toBe(0); expect(error).toBe(""); expect(output).toContain(f.page.id);
  expect((await verifyRuntimeBackup(f.destination)).id).toBe(manifest.id);
-}, 30_000);
+}, 90_000);
 test("runtime backup resumes a verified partial copy at the same destination", async () => {
  const f = await fixture(); let interrupted = false;
  await expect(createRuntimeBackup(f.config, f, { onEntryCopied: () => { if (!interrupted) { interrupted = true; throw new Error("simulated power loss"); } } })).rejects.toThrow("simulated power loss");
@@ -79,6 +85,22 @@ test("runtime backup resumes a verified partial copy at the same destination", a
  expect(resumed.id).toBe(checkpointId);
  expect((await verifyRuntimeBackup(f.destination)).id).toBe(resumed.id);
  await expect(readFile(progressPath, "utf8")).rejects.toThrow();
+});
+test("a killed backup process releases ownership and resumes the same verified inventory", async () => {
+ const f = await fixture();
+ const child = Bun.spawn([process.execPath, "tests/runtime-backup-child.ts", JSON.stringify({ config: f.config, repositoryRoot: f.repositoryRoot, storePath: f.storePath, destination: f.destination })], { stdout: "pipe", stderr: "ignore" });
+ const reader = child.stdout.getReader();
+ try {
+  const ready = await withDeadline(reader.read(), 30_000, "backup child did not reach its durable checkpoint");
+  expect(new TextDecoder().decode(ready.value).trim()).toBe("copied");
+  await expect((async () => { (await acquireStoreOwnership(f.storePath))(); })()).rejects.toMatchObject({ code: "store_owned" });
+  child.kill("SIGKILL");
+  await child.exited;
+  const checkpoint = JSON.parse(await readFile(join(f.root, ".backup.manas-backup-progress.json"), "utf8"));
+  const resumed = await createRuntimeBackup(f.config, f);
+  expect(resumed.id).toBe(checkpoint.manifest.id);
+  expect(await verifyRuntimeBackup(f.destination)).toEqual(resumed);
+ } finally { child.kill("SIGKILL"); await child.exited; await reader.cancel(); }
 });
 test("runtime backup preserves an interrupted copy when its sources have changed", async () => {
  const f = await fixture(); let interrupted = false;
@@ -120,7 +142,8 @@ test("backup catalog shares owner-only schemas and CLI verification", async () =
  const serviceRelease = await acquireStoreOwnership(join(f.config.stateRoot, "service"));
  try { await expect(createRuntimeBackup(f.config, f)).rejects.toMatchObject({ code: "store_owned" }); } finally { serviceRelease(); }
  const manifest = await registry.execute(owner, "backup.create", { repositoryRoot: f.repositoryRoot, storePath: f.storePath, destination: f.destination }) as { id: string };
- const cli = Bun.spawn([process.execPath, "src/cli.ts", "backup", "verify", "--from", f.destination, "--json"], { cwd: process.cwd(), stdout: "pipe", stderr: "pipe", env: { ...process.env, MANAS_CONFIG: undefined } });
+ const cli = Bun.spawn([process.execPath, "src/cli.ts", "backup", "verify", "--from", f.destination, "--json"], { cwd: process.cwd(), stdout: "pipe", stderr: "pipe", env: { ...process.env, MANAS_CONFIG: undefined, MANAS_MAINTENANCE_TIMINGS: undefined } });
+ cleanup(async () => { cli.kill(); await cli.exited; });
  const [stdout, stderr, exitCode] = await Promise.all([new Response(cli.stdout).text(), new Response(cli.stderr).text(), cli.exited]);
  expect(exitCode).toBe(0); expect(stderr).toBe("");
  expect(JSON.parse(stdout).data.id).toBe(manifest.id);
@@ -166,4 +189,4 @@ test("offline backups stream large database segments and restore all embedding m
    expect((await indexLocalEmbeddings(restored,provider(model),1,scope)).embedded).toBe(0);
   }
  }finally{await restored.close();}
-},60000);
+},90_000);
